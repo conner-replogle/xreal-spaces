@@ -37,7 +37,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var autoRecenterTimer: Timer?
     private var recenterBaseline = 0.0
     private var lastGlassesRecenter = 0.0
-    private var facingSince: Double?
+    private var steadySince: Double?
     private var imuState = "off"
     private var imuStarted = false
     private var renderStats = ""
@@ -523,14 +523,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         let (pose, _, age) = tracker.pose(at: now)
         guard age < 0.25 else { return }
         let headYaw = HeadTracker.yaw(of: pose.orientation)          // relative to car-forward (vehicle mode)
+        let f = pose.orientation.act(Frame.forward)
+        let pitchDeg = asin(max(-1, min(1, f.y))) * 180 / .pi
         let speed = simd_length(pose.angularVelocity) * 180 / .pi
         let p = sourceLock.withLock { pan }
         let slideDeg = p.offset(carHeading: tracker.vehicleHeading) * 180 / .pi * settings.carCompensationStrength
         let margin = settings.carSlideMarginDegrees
-        // Re-anchor when the slide uses most of the margin and the head is close enough to car-forward
-        // that the new slide (= -head angle) stays within the margin.
-        guard abs(slideDeg) > 0.7 * margin, abs(headYaw * 180 / .pi) < 0.6 * margin, speed < 20 else { return }
-        glassesRecenter(reason: String(format: "slide %.1f°, head %.1f°", slideDeg, headYaw * 180 / .pi), headYaw: headYaw)
+        // Re-anchor only when the slide uses most of the margin AND the head is looking straight ahead —
+        // level (the glasses recenter on pitch too) and near car-forward — and has been steady for 0.5 s.
+        let headReady = abs(headYaw * 180 / .pi) < 0.6 * margin && abs(pitchDeg) < 6 && speed < 8
+        if !headReady { steadySince = nil; return }
+        if steadySince == nil { steadySince = now }
+        guard abs(slideDeg) > 0.7 * margin, now - steadySince! >= 0.5 else { return }
+        steadySince = nil
+        glassesRecenter(reason: String(format: "slide %.1f°, head yaw %.1f° pitch %.1f°", slideDeg, headYaw * 180 / .pi, pitchDeg), headYaw: headYaw)
     }
 
     private func resetPan() {
