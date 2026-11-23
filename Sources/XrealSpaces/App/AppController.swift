@@ -260,8 +260,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         tryStartGlasses()
     }
 
+    private var retryPending = false
+
+    /// Schedules the next start step; at most one is pending so attempts are counted once.
     private func retryStart(after seconds: Double = 0.5) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.tryStartGlasses() }
+        guard !retryPending else { return }
+        retryPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            self?.retryPending = false
+            self?.tryStartGlasses()
+        }
     }
 
     /// Step-by-step start: un-mirror → create virtual screens → wait for a stable arrangement →
@@ -269,7 +277,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private func tryStartGlasses() {
         guard glassesSession, glassesWindow == nil, !userStopped else { return }
         startAttempts += 1
-        guard startAttempts <= 30 else {
+        guard startAttempts <= 40 else {
             abortGlasses("Could not set up the glasses as a separate display. Set them to Extended in System Settings → Displays, then choose Show Screens in Glasses.")
             return
         }
@@ -281,11 +289,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
         // Put the glasses in the spatial mode the output needs. UltraWide makes the 1S re-advertise as a
         // 3840x1080 display, which takes a couple of seconds and a reconnect.
-        let isWide = CGDisplayPixelsWide(id) >= 3000
+        // Judge by shape, not width: macOS may run the 3840x1080 panel as a 1920x540-point Retina mode.
+        let b = CGDisplayBounds(id)
+        let isWide = b.height > 0 && b.width / b.height > 2.5
         let wantWide = settings.outputMode == .glassesAnchored
         if isWide != wantWide {
             let now = CACurrentMediaTime()
-            if glassesModeRequestedAt == nil || now - glassesModeRequestedAt! > 6 {
+            // Request once per session (re-sending UltraWide while it is switching toggles it back off);
+            // only retry after a long wait.
+            if glassesModeRequestedAt == nil || now - glassesModeRequestedAt! > 12 {
                 glassesModeRequestedAt = now
                 requestGlassesMode(settings.outputMode)
             }
@@ -455,7 +467,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             switch mode {
             case .glassesAnchored:
                 control.set(.setSpatialMode, 0) { Log.info("control", "Anchor mode: \($0)") }
-                control.set(.setUltraWide, 1) { Log.info("control", "UltraWide on: \($0)") }
+                control.get(.getUltraWide) { state in
+                    // Reply is empty (0) when off, or a value of 1 when on. Only switch it on if it is off.
+                    if case .number(let v) = state, v == 1 {
+                        Log.info("control", "UltraWide already on")
+                    } else {
+                        control.set(.setUltraWide, 1) { Log.info("control", "UltraWide on: \($0)") }
+                    }
+                }
             case .macTracked:
                 control.set(.setUltraWide, 0) { Log.info("control", "UltraWide off: \($0)") }
                 control.set(.setSpatialMode, 1) { Log.info("control", "Follow mode: \($0)") }
