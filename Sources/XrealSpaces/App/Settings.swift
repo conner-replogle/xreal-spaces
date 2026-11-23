@@ -13,7 +13,6 @@ struct Settings: Codable, Equatable {
     var diagonalFOV = 52.0
     /// Extra prediction added on top of sample age, seconds (display scan-out latency).
     var extraPrediction = 0.012
-    var axisMap = AxisMap.xrealOne
     /// Put the glasses into Follow mode / stabilizer off over the control channel on start.
     var configureGlassesOnStart = true
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.

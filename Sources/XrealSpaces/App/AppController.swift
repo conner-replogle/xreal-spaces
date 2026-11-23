@@ -39,7 +39,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     // MARK: Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("app", "launch args=\(args.dropFirst().joined(separator: " "))")
-        tracker.setAxisMap(settings.axisMap)
+        tracker.setAxisMap(.xrealOne)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "visionpro", accessibilityDescription: "XREAL Spaces")
             ?? NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "XREAL Spaces")
@@ -109,6 +109,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             startGlasses()
         } else if let w = glassesWindow, let target = glassesTarget(), let screen = GlassesLink.screen(for: target) {
             w.setFrame(screen.frame, display: true)
+            logGlassesGeometry()
         } else if glassesWindow != nil, glassesTarget() == nil {
             Log.info("app", "glasses display gone")
             stopGlasses()
@@ -130,7 +131,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         if CGDisplayIsInMirrorSet(id) != 0 {
             alert("Glasses are mirroring", "Set the glasses to \"Extended display\" in System Settings → Displays so XREAL Spaces can draw on them.")
         }
-        let window = NSWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false, screen: screen)
+        // Note: the `screen:` initializer treats contentRect as screen-relative, so place it explicitly below.
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: screen.frame.size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.level = .screenSaver
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         window.backgroundColor = .black
@@ -143,7 +145,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         window.orderFrontRegardless()
         glassesWindow = window
         Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame)")
+        logGlassesGeometry()
         startImu()
+    }
+
+    private func logGlassesGeometry() {
+        // NSScreen frames can be stale right after display changes; re-check shortly after.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, let w = self.glassesWindow else { return }
+            if let id = self.glassesTarget(), let screen = GlassesLink.screen(for: id), w.frame != screen.frame {
+                w.setFrame(screen.frame, display: true)
+            }
+            let layer = w.contentView?.layer as? CAMetalLayer
+            Log.info("app", "glasses window \(w.frame) on \(w.screen?.localizedName ?? "?") view \(w.contentView?.bounds ?? .zero) drawable \(layer?.drawableSize ?? .zero)")
+        }
     }
 
     private func stopGlasses() {

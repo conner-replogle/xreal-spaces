@@ -16,11 +16,14 @@ public struct AxisMap: Sendable, Equatable, Codable {
         self.accel = accel
     }
 
-    /// Measured on a worn XREAL 1S (motion fit, 2026-11-23): gyro and accel share raw axes
-    /// x right, y up, z back, i.e. already the render frame. The accelerometer reports the gravity
-    /// vector (worn level: raw y ≈ -9.6), so it is negated to get specific force (+y up at rest).
-    /// Turning left gives +y rotation; nodding down gives -x; tilting right gives -z.
-    public static let xrealOne = AxisMap(gyro: matrix_identity_double3x3, accel: -1 * matrix_identity_double3x3)
+    /// XREAL 1S raw frame: x right, y down, z forward (pocket-xr GLASSES.md). Gyro and accel share it
+    /// (motion fit on a worn 1S, 2026-11-23) and accel is specific force (worn level: raw y ≈ -9.6).
+    /// Render frame is x right, y up, z back, i.e. a 180° rotation about x applied to both sensors.
+    /// Verified by wearer: turning left moves the view left with this mapping.
+    public static let xrealOne: AxisMap = {
+        let m = simd_double3x3(diagonal: SIMD3(1, -1, -1))
+        return AxisMap(gyro: m, accel: m)
+    }()
 
     public static let identity = AxisMap(gyro: matrix_identity_double3x3, accel: matrix_identity_double3x3)
 
