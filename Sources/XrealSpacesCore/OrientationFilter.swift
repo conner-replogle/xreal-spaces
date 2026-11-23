@@ -17,10 +17,11 @@ public struct AxisMap: Sendable, Equatable, Codable {
     }
 
     /// Raw sensor frame x right, y down, z forward → x right, y up, z back (180° about x).
-    /// Accelerometer is assumed to report +g upward at rest (verify on hardware, stage c).
+    /// On a real XREAL 1S the accelerometer reads raw y ≈ +9.5 when level, i.e. it reports the
+    /// gravity vector (pointing down) rather than specific force, so accel is additionally negated.
     public static let xrealOne: AxisMap = {
         let m = simd_double3x3(diagonal: SIMD3(1, -1, -1))
-        return AxisMap(gyro: m, accel: m)
+        return AxisMap(gyro: m, accel: -1 * m)
     }()
 
     public static let identity = AxisMap(gyro: matrix_identity_double3x3, accel: matrix_identity_double3x3)

@@ -17,14 +17,16 @@ enum GlassesLink {
 
     /// USB devices with the XREAL vendor ID.
     static func usbDevices() -> [USBDevice] {
+        // Property matching on idVendor returns nothing on macOS 27, so enumerate and filter.
         guard let matching = IOServiceMatching("IOUSBHostDevice") else { return [] }
-        (matching as NSMutableDictionary)[kUSBVendorID] = vendorID
         var iter: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iter) }
         var out: [USBDevice] = []
         while case let service = IOIteratorNext(iter), service != 0 {
             defer { IOObjectRelease(service) }
+            let vid = (IORegistryEntryCreateCFProperty(service, kUSBVendorID as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int) ?? 0
+            guard vid == vendorID else { continue }
             let pid = (IORegistryEntryCreateCFProperty(service, kUSBProductID as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int) ?? 0
             let name = (IORegistryEntryCreateCFProperty(service, "USB Product Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String)
                 ?? knownProducts[pid] ?? String(format: "XREAL 0x%04X", pid)
