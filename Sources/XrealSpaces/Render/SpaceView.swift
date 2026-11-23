@@ -32,6 +32,9 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     private var _layout = ScreenLayout()
     private var _diagonalFOV = 52.0
     private var _poseProvider: ((Double) -> simd_quatd)?
+    private var _flat = false
+    /// Flat side-by-side composition (glasses-anchored mode): no head pose, screens fill the canvas.
+    var flat: Bool { get { configLock.withLock { _flat } } set { configLock.withLock { _flat = newValue } } }
     var source: ScreenSource? { get { configLock.withLock { _source } } set { configLock.withLock { _source = newValue } } }
     var layout: ScreenLayout { get { configLock.withLock { _layout } } set { configLock.withLock { _layout = newValue } } }
     var diagonalFOV: Double { get { configLock.withLock { _diagonalFOV } } set { configLock.withLock { _diagonalFOV = newValue } } }
@@ -57,7 +60,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     /// Sample the head pose this long before the frame's present time (late latching).
     var poseLeadTime = 0.003
 
-    private struct MeshKey: Equatable { var layout: ScreenLayout; var count: Int; var aspects: [Double] }
+    private struct MeshKey: Equatable { var layout: ScreenLayout; var count: Int; var aspects: [Double]; var flat: Bool; var canvasAspect: Double }
     private var meshKey: MeshKey?
     private var meshBuffers: [(MTLBuffer, Int)] = []
 
@@ -156,7 +159,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     private func render(drawable: CAMetalDrawable, targetTime: CFTimeInterval) {
         guard inflight.wait(timeout: .now() + 0.004) == .success else { return }
         guard let cmd = queue.makeCommandBuffer() else { inflight.signal(); return }
-        let (source, layout, diagonalFOV, poseProvider) = configLock.withLock { (_source, _layout, _diagonalFOV, _poseProvider) }
+        let (source, layout, diagonalFOV, poseProvider, flat) = configLock.withLock { (_source, _layout, _diagonalFOV, _poseProvider, _flat) }
         let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
 
         // Refresh mipmapped copies of any screen whose content changed (GPU blit + mip generation).
@@ -193,7 +196,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         let orientation = mouseLook ? simulatedPose() : (poseProvider?(targetTime) ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
         let aspect = Double(size.width / max(size.height, 1))
         let proj = Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
-        let vp = proj * Projection.view(orientation: orientation)
+        let vp = flat ? matrix_identity_float4x4 : proj * Projection.view(orientation: orientation)
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -203,11 +206,13 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { inflight.signal(); return }
         enc.setRenderPipelineState(pipeline)
 
-        let key = MeshKey(layout: layout, count: count, aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 })
+        let key = MeshKey(layout: layout, count: count, aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 },
+                          flat: flat, canvasAspect: aspect)
         if key != meshKey {
             meshKey = key
+            let flatMeshes = flat ? FlatLayout.sideBySide(aspects: key.aspects, canvasAspect: aspect) : []
             meshBuffers = (0..<count).compactMap { i in
-                let mesh = layout.mesh(index: i, count: count, aspect: key.aspects[i])
+                let mesh = flat ? flatMeshes[i] : layout.mesh(index: i, count: count, aspect: key.aspects[i])
                 return mesh.withUnsafeBytes { raw in
                     device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, mesh.count) }
                 }

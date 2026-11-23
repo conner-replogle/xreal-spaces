@@ -31,6 +31,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var startAttempts = 0
     private var lastScreenChange = CACurrentMediaTime()
     private var watchdog: Timer?
+    // Glasses-anchored mode.
+    private var glassesModeRequestedAt: Double?
+    private var glassesModeApplied: OutputMode?
+    private var autoRecenterTimer: Timer?
+    private var recenterBaseline = 0.0
+    private var lastGlassesRecenter = 0.0
+    private var facingSince: Double?
     private var imuState = "off"
     private var imuStarted = false
     private var renderStats = ""
@@ -125,6 +132,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if glassesModeApplied == .glassesAnchored { control.setAndWait(.setUltraWide, 0) }
         recorder.stop()
         cursorGuard.stop()
         macMotion.stop()
@@ -203,7 +211,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         checkGlassesSafety()
         Log.info("app", "screen parameters changed")
         logDisplays()
-        if glassesTarget() == nil {
+        if glassesTarget() == nil, GlassesLink.usbDevices().isEmpty {
             // Glasses unplugged: the next plug-in starts fresh even after an emergency stop.
             userStopped = false
             unmirrorAttempts = 0
@@ -220,8 +228,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             w.setFrame(screen.frame, display: true)
             logGlassesGeometry()
         } else if glassesSession, glassesTarget() == nil {
-            Log.info("app", "glasses display gone")
-            stopGlasses()
+            if GlassesLink.usbDevices().isEmpty {
+                Log.info("app", "glasses unplugged")
+                stopGlasses()
+            } else {
+                // Display reconnecting while the glasses stay on USB (mode switch): pause and retry.
+                Log.info("app", "glasses display reconnecting")
+                removeGlassesView()
+                retryStart(after: 1)
+            }
         }
     }
 
@@ -240,6 +255,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         glassesSession = true
         startAttempts = 0
         unmirrorAttempts = 0
+        glassesModeRequestedAt = nil
+        control.connect { ok in Log.info("control", ok ? "connected" : "control port unavailable") }
         tryStartGlasses()
     }
 
@@ -257,9 +274,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             return
         }
         guard let id = glassesTarget() else {
+            // Still on USB: the display is reconnecting (e.g. switching UltraWide) — wait for it.
+            if !GlassesLink.usbDevices().isEmpty { retryStart(); return }
             abortGlasses("Glasses display not found")
             return
         }
+        // Put the glasses in the spatial mode the output needs. UltraWide makes the 1S re-advertise as a
+        // 3840x1080 display, which takes a couple of seconds and a reconnect.
+        let isWide = CGDisplayPixelsWide(id) >= 3000
+        let wantWide = settings.outputMode == .glassesAnchored
+        if isWide != wantWide {
+            let now = CACurrentMediaTime()
+            if glassesModeRequestedAt == nil || now - glassesModeRequestedAt! > 6 {
+                glassesModeRequestedAt = now
+                requestGlassesMode(settings.outputMode)
+            }
+            statusMessage = wantWide ? "Switching the glasses to UltraWide anchor…" : "Switching the glasses to Follow mode…"
+            retryStart()
+            return
+        }
+        if glassesModeApplied != settings.outputMode, !wantWide {
+            requestGlassesMode(.macTracked)   // Follow + stabilizer off (no display change needed)
+        }
+        glassesModeApplied = settings.outputMode
         // Create the extra screens first: macOS remembers an arrangement per set of displays, so adding
         // them can re-apply a saved "mirror" layout. Un-mirroring afterwards saves "extended" for this set.
         if displays.displayIDs.count < settings.screenCount {
@@ -302,6 +339,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         cursorGuard.fallbackDisplay = mirrorSourceID() ?? CGMainDisplayID()
         cursorGuard.start()
         startWatchdog()
+        if settings.outputMode == .glassesAnchored { startAutoRecenter() }
         restartCaptures()
         logGlassesGeometry()
         startImu()
@@ -332,6 +370,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private func removeGlassesView() {
         watchdog?.invalidate()
         watchdog = nil
+        autoRecenterTimer?.invalidate()
+        autoRecenterTimer = nil
         cursorGuard.stop()
         cursorGuard.blockedDisplay = nil
         (glassesWindow?.contentView as? SpaceView)?.stop()
@@ -389,6 +429,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private func stopGlasses() {
         glassesSession = false
         removeGlassesView()
+        if glassesModeApplied == .glassesAnchored, glassesTarget() != nil {
+            control.set(.setUltraWide, 0) { Log.info("control", "UltraWide off: \($0)") }
+        }
+        glassesModeApplied = nil
         if !screensWanted { destroyDisplays() }
     }
 
@@ -396,15 +440,75 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         guard !imuStarted else { return }
         imuStarted = true
         imu.start()
+        control.connect { [control] ok in
+            guard ok else { return }
+            control.get(.softwareVersion) { Log.info("control", "firmware: \($0)") }
+        }
+    }
+
+    /// Glasses-anchored: Anchor + UltraWide (3840x1080 canvas anchored by the glasses' chip).
+    /// Mac-tracked: UltraWide off, Follow mode, stabilizer off (so the chip does not move the image).
+    private func requestGlassesMode(_ mode: OutputMode) {
         guard settings.configureGlassesOnStart else { return }
         control.connect { [control] ok in
             guard ok else { Log.info("control", "control port unavailable"); return }
-            control.get(.softwareVersion) { Log.info("control", "firmware: \($0)") }
-            control.get(.getSpatialMode) { Log.info("control", "spatial mode before: \($0)") }
-            // Follow mode + stabilizer off so the glasses don't reproject on top of our anchoring.
-            control.set(.setSpatialMode, 1) { Log.info("control", "set Follow mode: \($0)") }
-            control.set(.setStabilizer, 0) { Log.info("control", "stabilizer off: \($0)") }
+            switch mode {
+            case .glassesAnchored:
+                control.set(.setSpatialMode, 0) { Log.info("control", "Anchor mode: \($0)") }
+                control.set(.setUltraWide, 1) { Log.info("control", "UltraWide on: \($0)") }
+            case .macTracked:
+                control.set(.setUltraWide, 0) { Log.info("control", "UltraWide off: \($0)") }
+                control.set(.setSpatialMode, 1) { Log.info("control", "Follow mode: \($0)") }
+                control.set(.setStabilizer, 0) { Log.info("control", "stabilizer off: \($0)") }
+            }
         }
+    }
+
+    // MARK: Glasses-anchored recentering (car / travel)
+    private func startAutoRecenter() {
+        autoRecenterTimer?.invalidate()
+        recenterBaseline = tracker.vehicleHeading
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.autoRecenterTick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        autoRecenterTimer = t
+    }
+
+    private func autoRecenterTick() {
+        guard settings.outputMode == .glassesAnchored, glassesWindow != nil else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastGlassesRecenter > 1.5 else { return }
+        let (pose, _, age) = tracker.pose(at: now)
+        guard age < 0.25 else { return }                       // need fresh head tracking
+        let f = pose.orientation.act(Frame.forward)
+        let yaw = atan2(-f.x, -f.z) * 180 / .pi
+        let pitch = asin(max(-1, min(1, f.y))) * 180 / .pi
+        let speed = simd_length(pose.angularVelocity) * 180 / .pi
+        switch settings.motionMode {
+        case .vehicle:
+            // Head pose here is relative to the car. Recenter only while facing car-forward and steady,
+            // so the canvas lands straight ahead.
+            let turned = (tracker.vehicleHeading - recenterBaseline) * 180 / .pi
+            guard abs(turned) >= settings.autoRecenterDegrees, abs(yaw) < 8, abs(pitch) < 15, speed < 15 else { return }
+            glassesRecenter(reason: String(format: "car turned %.1f°", turned), resetTracker: false)
+        case .travel:
+            guard abs(yaw) >= settings.travelRecenterDegrees, speed < 10 else { facingSince = nil; return }
+            if facingSince == nil { facingSince = now }
+            if now - facingSince! >= 4 {
+                facingSince = nil
+                glassesRecenter(reason: String(format: "facing %.0f° away for 4 s", yaw), resetTracker: true)
+            }
+        case .world:
+            return
+        }
+    }
+
+    private func glassesRecenter(reason: String, resetTracker: Bool) {
+        lastGlassesRecenter = CACurrentMediaTime()
+        recenterBaseline = tracker.vehicleHeading
+        if resetTracker { tracker.recenter() }
+        control.recenterGlasses { Log.info("control", "recenter (\(reason)): \($0)") }
     }
 
     private func makeSpaceView(frame: NSRect) -> SpaceView? {
@@ -413,6 +517,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             v.source = self
             v.layout = settings.layout
             v.diagonalFOV = settings.diagonalFOV
+            v.flat = settings.outputMode == .glassesAnchored && previewWindow == nil
             v.poseProvider = { [tracker, weak self] target in
                 let extra = self?.sourceLock.withLock { self?.predictionOffset ?? 0.02 } ?? 0.02
                 return tracker.pose(at: target + extra).predicted
@@ -458,8 +563,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     // MARK: Actions
     @objc private func recenter() {
         tracker.recenter()
-        control.set(.spatialRecenter, 1)   // harmless if unsupported
+        if settings.outputMode == .glassesAnchored, glassesWindow != nil {
+            glassesRecenter(reason: "manual", resetTracker: false)
+        }
         Log.info("app", "recenter")
+    }
+
+    @objc private func setOutputMode(_ sender: NSMenuItem) {
+        let mode = OutputMode.allCases[sender.tag]
+        guard mode != settings.outputMode else { return }
+        settings.outputMode = mode
+        settings.save()
+        Log.info("app", "output mode \(mode.rawValue)")
+        if glassesSession {
+            // Restart the session in the new mode (switches the glasses' mode too).
+            removeGlassesView()
+            startAttempts = 0
+            glassesModeRequestedAt = nil
+            retryStart(after: 0.2)
+        }
     }
 
     @objc private func toggleGlasses() {
@@ -596,6 +718,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         menu.addItem(item("Preview Window", #selector(showPreview)))
         menu.addItem(.separator())
 
+        let modeItem = NSMenuItem(title: "Display Mode", action: nil, keyEquivalent: "")
+        let modeMenu = NSMenu()
+        for (i, (m, label)) in [(OutputMode.glassesAnchored, "Glasses-anchored (steadiest)"), (.macTracked, "Mac-tracked 3D")].enumerated() {
+            let it = item(label, #selector(setOutputMode(_:)))
+            it.tag = i
+            it.state = settings.outputMode == m ? .on : .off
+            modeMenu.addItem(it)
+        }
+        modeItem.submenu = modeMenu
+        menu.addItem(modeItem)
         menu.addItem(submenu("Extra Screens", options: [(0, "None (MacBook screen only)"), (1, "1"), (2, "2")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
         menu.addItem(submenu("Distance", options: [(100, "Near (1.0 m)"), (150, "Medium (1.5 m)"), (220, "Far (2.2 m)")],
                              current: Int(settings.layout.radius * 100), action: #selector(setDistance(_:))))

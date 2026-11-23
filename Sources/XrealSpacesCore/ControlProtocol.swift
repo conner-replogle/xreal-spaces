@@ -12,6 +12,8 @@ public enum ControlCommand: UInt16, Sendable {
     case deviceID = 0x2729
     case keyStateChange = 0x272E
     case displayInputMode = 0x2822       // 0 regular, 1 SBS
+    case getUltraWide = 0x2825
+    case setUltraWide = 0x2826           // 1S: glasses re-advertise as 3840x1080 (32:9) when on
     case nativeRecenter = 0x2827
     case buttonsDisabled = 0x2829
     case setSpatialMode = 0x282C         // 0 Anchor, 1 Follow, 2 Side View, 3 UltraWide
@@ -44,6 +46,8 @@ public struct ControlFrame: Sendable, Equatable {
 
 public enum ControlCodec {
     public static func getBody() -> [UInt8] { [0x18, 0x00] }
+    /// Body for argument-less actions such as recenter.
+    public static func actionBody() -> [UInt8] { [0x1A, 0x00] }
 
     public static func setBody(_ value: UInt32) -> [UInt8] {
         let v = varint(UInt64(value))

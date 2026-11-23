@@ -427,3 +427,21 @@ import simd
         }
     }
 }
+
+@Suite struct FlatLayoutTests {
+    @Test func twoScreensFillUltrawideHalves() {
+        // 3840x1080 canvas, two 16:9 screens: each fills exactly one half.
+        let m = FlatLayout.sideBySide(aspects: [9.0 / 16, 9.0 / 16], canvasAspect: 3840.0 / 1080)
+        #expect(abs(m[0][0].position.x - -1) < 1e-5 && abs(m[0][2].position.x - 0) < 1e-5)
+        #expect(abs(m[1][0].position.x - 0) < 1e-5 && abs(m[1][2].position.x - 1) < 1e-5)
+        #expect(abs(m[0][0].position.y - 1) < 1e-5 && abs(m[0][1].position.y - -1) < 1e-5)
+    }
+
+    @Test func tallerScreenIsPillarboxed() {
+        // MacBook 16:10.3 content in a 16:9 slot: full height, narrower than the slot, centred.
+        let m = FlatLayout.sideBySide(aspects: [2234.0 / 3456, 9.0 / 16], canvasAspect: 3840.0 / 1080)
+        let left = m[0][0].position.x, right = m[0][2].position.x
+        #expect(abs(m[0][0].position.y - 1) < 1e-5)
+        #expect(right - left < 1 && abs((left + right) / 2 - -0.5) < 1e-5)
+    }
+}

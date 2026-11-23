@@ -47,6 +47,8 @@ public final class HeadTracker: @unchecked Sendable {
     private var carHostTime = -1.0
     private var lastCarHostTime: Double?
     private var carGyroFiltered = SIMD3<Double>.zero
+    /// Integrated vehicle heading about true vertical, radians (positive = turned left).
+    private var carHeading = 0.0
     /// Low-pass cutoff for the vehicle rotation, Hz (removes taps/typing on the laptop).
     private var carCutoffHz = 6.0
     private var followTimeConstant: Double?
@@ -143,6 +145,7 @@ public final class HeadTracker: @unchecked Sendable {
             let tau = 1 / (2 * .pi * carCutoffHz)
             carGyroFiltered += (w - carGyroFiltered) * min(1, dt / (tau + dt))
             carGyro = carGyroFiltered
+            carHeading += simd_dot(carGyro, mount.up) * dt
             carAccel = accel
             mount.update(carAccel: accel, carGyro: carGyro, dt: dt)
             carHostTime = hostTime
@@ -168,6 +171,9 @@ public final class HeadTracker: @unchecked Sendable {
     public func setSmoothing(minCutoff: Double?, beta: Double = 4) {
         lock.withLock { smoother = minCutoff.map { OrientationSmoother(minCutoff: $0, beta: beta) } }
     }
+
+    /// Vehicle heading from the MacBook IMU (radians, positive = left), for glasses-anchored recentering.
+    public var vehicleHeading: Double { lock.withLock { carHeading } }
 
     public var carStats: (calibrated: Bool, mountUp: SIMD3<Double>, active: Bool) {
         lock.withLock { (carBias.hasEstimate, mount.up, usingVehicle) }

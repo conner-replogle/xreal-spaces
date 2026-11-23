@@ -2,7 +2,20 @@ import Foundation
 import XrealSpacesCore
 
 /// Persistent user settings (UserDefaults, JSON-encoded).
+/// How the screens are kept fixed in space.
+enum OutputMode: String, Codable, CaseIterable {
+    /// The glasses' chip anchors a 3840x1080 UltraWide canvas (steadiest); the Mac composes it flat.
+    case glassesAnchored
+    /// The Mac renders the screens in 3D from the head pose (works with any glasses mode).
+    case macTracked
+}
+
 struct Settings: Codable, Equatable {
+    var outputMode = OutputMode.glassesAnchored
+    /// Glasses-anchored car mode: recenter once the car has turned this far (degrees).
+    var autoRecenterDegrees = 3.0
+    /// Glasses-anchored travel mode: recenter after facing a new direction this far (degrees) for 4 s.
+    var travelRecenterDegrees = 20.0
     /// Show the MacBook's own screen in the glasses (straight ahead).
     var mirrorMainDisplay = true
     /// Extra virtual screens, created only while the glasses are showing them.

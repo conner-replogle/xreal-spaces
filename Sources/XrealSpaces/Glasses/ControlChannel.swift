@@ -11,8 +11,11 @@ final class ControlChannel {
     private var nextTx: UInt32 = 1
     private var pending: [UInt32: (ControlCodec.Response) -> Void] = [:]
 
+    var isConnected: Bool { queue.sync { connection?.state == .ready } }
+
     func connect(completion: @escaping (Bool) -> Void) {
         queue.async {
+            if let c = self.connection, c.state == .ready { completion(true); return }
             let conn = NWConnection(host: "169.254.2.1", port: 52999, using: .tcp)
             self.connection = conn
             var done = false
@@ -41,6 +44,18 @@ final class ControlChannel {
 
     func set(_ cmd: ControlCommand, _ value: UInt32, completion: @escaping (ControlCodec.Response) -> Void = { _ in }) {
         send(cmd.rawValue, body: ControlCodec.setBody(value), completion: completion)
+    }
+
+    /// Re-anchors the glasses' own canvas in front of the current head direction (verified on the 1S).
+    func recenterGlasses(completion: @escaping (ControlCodec.Response) -> Void = { _ in }) {
+        send(ControlCommand.nativeRecenter.rawValue, body: ControlCodec.actionBody(), completion: completion)
+    }
+
+    /// Sends and waits (bounded) — for use during app termination.
+    func setAndWait(_ cmd: ControlCommand, _ value: UInt32, timeout: TimeInterval = 0.6) {
+        let sem = DispatchSemaphore(value: 0)
+        set(cmd, value) { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + timeout)
     }
 
     private func send(_ cmd: UInt16, body: [UInt8], completion: @escaping (ControlCodec.Response) -> Void) {

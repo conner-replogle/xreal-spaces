@@ -84,3 +84,28 @@ public enum Projection {
         return simd_float4x4(simd_quatf(ix: Float(q.imag.x), iy: Float(q.imag.y), iz: Float(q.imag.z), r: Float(q.real)))
     }
 }
+
+/// Flat side-by-side layout in normalized device coordinates, for the glasses-anchored mode where the
+/// glasses' chip does the 3D anchoring and the Mac only composes a 2D canvas.
+public enum FlatLayout {
+    /// Splits the canvas into equal slots and fits each screen (aspect = height / width) centred in its slot.
+    /// `canvasAspect` = canvas width / height in pixels.
+    public static func sideBySide(aspects: [Double], canvasAspect: Double) -> [[ScreenVertex]] {
+        let n = Double(max(aspects.count, 1))
+        return aspects.enumerated().map { i, a in
+            let slotW = canvasAspect / n          // slot width in units of canvas height
+            var w = slotW, h = slotW * a
+            if h > 1 { h = 1; w = 1 / a }
+            // Convert to NDC: x spans 2 over canvasAspect units, y spans 2 over 1 unit.
+            let cx = -1 + (Double(i) + 0.5) * 2 / n
+            let hw = w / canvasAspect, hh = h
+            let x0 = Float(cx - hw), x1 = Float(cx + hw), y0 = Float(-hh), y1 = Float(hh)
+            return [
+                ScreenVertex(position: SIMD4(x0, y1, 0.5, 1), uv: SIMD2(0, 0)),
+                ScreenVertex(position: SIMD4(x0, y0, 0.5, 1), uv: SIMD2(0, 1)),
+                ScreenVertex(position: SIMD4(x1, y1, 0.5, 1), uv: SIMD2(1, 0)),
+                ScreenVertex(position: SIMD4(x1, y0, 0.5, 1), uv: SIMD2(1, 1)),
+            ]
+        }
+    }
+}
