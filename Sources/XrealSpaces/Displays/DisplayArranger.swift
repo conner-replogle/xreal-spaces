@@ -49,6 +49,10 @@ final class CursorGuard {
     private var timer: Timer?
     private var lastGood: CGPoint?
     var blockedDisplay: CGDirectDisplayID?
+    /// Where to put the pointer if it is on the blocked display with no known-good position (e.g. the
+    /// middle of the MacBook screen). Must be on a different, verified-safe display.
+    var fallbackDisplay: CGDirectDisplayID?
+    private(set) var pushes = 0
 
     func start() {
         guard timer == nil else { return }
@@ -73,10 +77,19 @@ final class CursorGuard {
         }
         let bounds = CGDisplayBounds(id)
         if bounds.contains(loc) {
-            // Only push back to a known-good spot that is outside the blocked display; never invent one.
-            guard let target = lastGood, !bounds.contains(target) else { return }
+            var target = lastGood
+            if target == nil || bounds.contains(target!), let fb = fallbackDisplay, fb != id,
+               CGDisplayIsActive(fb) != 0, CGDisplayIsInMirrorSet(fb) == 0 {
+                let b = CGDisplayBounds(fb)
+                target = CGPoint(x: b.midX, y: b.midY)
+            }
+            guard let target, !bounds.contains(target) else { return }
             CGWarpMouseCursorPosition(target)
-            CGAssociateMouseAndMouseCursorPosition(1)
+            CGAssociateMouseAndMouseCursorPosition(1)   // also cancels the post-warp click suppression
+            pushes += 1
+            if pushes <= 5 || pushes % 100 == 0 {
+                Log.info("cursor", String(format: "pointer was on the glasses display at (%.0f, %.0f); moved to (%.0f, %.0f) [%d]", loc.x, loc.y, target.x, target.y, pushes))
+            }
         } else {
             lastGood = loc
         }

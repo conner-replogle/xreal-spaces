@@ -26,12 +26,16 @@ struct Settings: Codable, Equatable {
     var travelFollowSeconds = 8.0
     /// Vehicle mode: very slow re-center that absorbs residual drift, seconds.
     var vehicleDriftSeconds = 90.0
-    /// Jitter smoothing in car/travel modes: One-Euro minimum cutoff, Hz (nil = off).
-    var smoothingMinCutoff: Double? = 1.2
+    /// Optional jitter smoothing (One-Euro minimum cutoff, Hz; nil = off). Off by default: any lag in the
+    /// head pose makes world-locked screens swim with small head movements.
+    var smoothingMinCutoff: Double? = nil
+    /// Car mode: low-pass on the MacBook's rotation, Hz. Car turns/bumps are slow; taps on the laptop
+    /// (typing, trackpad) are sharp and get filtered out.
+    var carRotationCutoffHz = 6.0
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
-    private static let key = "settings.v2"
+    private static let key = "settings.v3"
 
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }

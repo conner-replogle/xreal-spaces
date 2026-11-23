@@ -273,6 +273,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame) after \(startAttempts) steps")
         DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: id)
         cursorGuard.blockedDisplay = id
+        cursorGuard.fallbackDisplay = mirrorSourceID() ?? CGMainDisplayID()
         cursorGuard.start()
         startWatchdog()
         restartCaptures()
@@ -487,6 +488,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
         case .vehicle:
             tracker.setVehicleMode(true)
+            tracker.setCarRotationCutoff(hz: settings.carRotationCutoffHz)
             tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
             if macMotion.start() {
                 tracker.setFollow(timeConstant: settings.vehicleDriftSeconds)

@@ -46,6 +46,9 @@ public final class HeadTracker: @unchecked Sendable {
     private var carAccel = SIMD3<Double>(0, 9.80665, 0)
     private var carHostTime = -1.0
     private var lastCarHostTime: Double?
+    private var carGyroFiltered = SIMD3<Double>.zero
+    /// Low-pass cutoff for the vehicle rotation, Hz (removes taps/typing on the laptop).
+    private var carCutoffHz = 6.0
     private var followTimeConstant: Double?
     private var smoother: OrientationSmoother?
     private var usingVehicle = false
@@ -133,11 +136,18 @@ public final class HeadTracker: @unchecked Sendable {
         lock.withLock {
             let dt = lastCarHostTime.map { min(max(hostTime - $0, 0), 0.1) } ?? 0.01
             lastCarHostTime = hostTime
-            carGyro = carBias.process(gyro: gyro, accel: accel, dt: dt)
+            let w = carBias.process(gyro: gyro, accel: accel, dt: dt)
+            let tau = 1 / (2 * .pi * carCutoffHz)
+            carGyroFiltered += (w - carGyroFiltered) * min(1, dt / (tau + dt))
+            carGyro = carGyroFiltered
             carAccel = accel
             mount.update(carAccel: accel, carGyro: carGyro, dt: dt)
             carHostTime = hostTime
         }
+    }
+
+    public func setCarRotationCutoff(hz: Double) {
+        lock.withLock { carCutoffHz = max(0.2, hz) }
     }
 
     /// Vehicle mode: render the head relative to the MacBook (all axes) when its data is fresh.
