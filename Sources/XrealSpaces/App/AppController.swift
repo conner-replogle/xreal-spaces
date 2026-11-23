@@ -47,7 +47,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     nonisolated var screenCount: Int {
         sourceLock.withLock { sourceCaptures.isEmpty ? sourcePlaceholderCount : sourceCaptures.count }
     }
-    nonisolated func frame(for index: Int) -> (CVMetalTexture, MTLTexture)? {
+    nonisolated func frame(for index: Int) -> (CVMetalTexture, MTLTexture, Int)? {
         let c = sourceLock.withLock { index < sourceCaptures.count ? sourceCaptures[index] : nil }
         return c?.currentFrame()
     }

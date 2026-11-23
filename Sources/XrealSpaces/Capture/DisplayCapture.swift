@@ -26,10 +26,10 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Latest frame. Callers must keep the returned `CVMetalTexture` alive until the GPU is done with it.
-    func currentFrame() -> (CVMetalTexture, MTLTexture)? {
+    func currentFrame() -> (CVMetalTexture, MTLTexture, Int)? {
         lock.lock(); defer { lock.unlock() }
         guard let t = latest, let mtl = CVMetalTextureGetTexture(t) else { return nil }
-        return (t, mtl)
+        return (t, mtl, frameCount)
     }
 
     var contentAspect: Double {

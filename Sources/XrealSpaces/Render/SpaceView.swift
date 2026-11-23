@@ -7,7 +7,8 @@ import XrealSpacesCore
 /// Source of screen textures for the renderer. Called from the render thread: must be thread-safe.
 protocol ScreenSource: AnyObject {
     var screenCount: Int { get }
-    func frame(for index: Int) -> (CVMetalTexture, MTLTexture)?
+    /// Latest frame plus a sequence number that changes whenever the content changes.
+    func frame(for index: Int) -> (CVMetalTexture, MTLTexture, Int)?
     func aspect(for index: Int) -> Double
 }
 
@@ -42,6 +43,19 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     // Mouse-drag simulated head pose for the preview window.
     var mouseLook = false
     private var simYaw = 0.0, simPitch = 0.0
+
+    /// Mipmapped copies of the captured screens (render thread only). Minifying ~2x without mipmaps
+    /// makes text shimmer under sub-pixel head motion.
+    private var mipTextures: [Int: (texture: MTLTexture, seq: Int)] = [:]
+    private lazy var sampler: MTLSamplerState = {
+        let d = MTLSamplerDescriptor()
+        d.minFilter = .linear; d.magFilter = .linear; d.mipFilter = .linear
+        d.maxAnisotropy = 8
+        d.sAddressMode = .clampToEdge; d.tAddressMode = .clampToEdge
+        return device.makeSamplerState(descriptor: d)!
+    }()
+    /// Sample the head pose this long before the frame's present time (late latching).
+    var poseLeadTime = 0.003
 
     private struct MeshKey: Equatable { var layout: ScreenLayout; var count: Int; var aspects: [Double] }
     private var meshKey: MeshKey?
@@ -140,11 +154,42 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     }
 
     private func render(drawable: CAMetalDrawable, targetTime: CFTimeInterval) {
-        let t0 = CACurrentMediaTime()
         guard inflight.wait(timeout: .now() + 0.004) == .success else { return }
         guard let cmd = queue.makeCommandBuffer() else { inflight.signal(); return }
         let (source, layout, diagonalFOV, poseProvider) = configLock.withLock { (_source, _layout, _diagonalFOV, _poseProvider) }
         let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+
+        // Refresh mipmapped copies of any screen whose content changed (GPU blit + mip generation).
+        var held: [CVMetalTexture] = []
+        let count = source?.screenCount ?? 2
+        var screenTextures: [MTLTexture?] = []
+        for i in 0..<count {
+            guard let f = source?.frame(for: i) else { screenTextures.append(nil); continue }
+            let src = f.1
+            var entry = mipTextures[i]
+            if entry == nil || entry!.texture.width != src.width || entry!.texture.height != src.height {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: src.width, height: src.height, mipmapped: true)
+                d.usage = [.shaderRead]
+                d.storageMode = .private
+                entry = device.makeTexture(descriptor: d).map { ($0, -1) }
+            }
+            if var e = entry, e.seq != f.2, let blit = cmd.makeBlitCommandEncoder() {
+                blit.copy(from: src, sourceSlice: 0, sourceLevel: 0, to: e.texture, destinationSlice: 0, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+                blit.generateMipmaps(for: e.texture)
+                blit.endEncoding()
+                held.append(f.0)
+                e.seq = f.2
+                entry = e
+            }
+            mipTextures[i] = entry
+            screenTextures.append(entry?.texture)
+        }
+
+        // Late latching: wait until just before the frame is due, then read the freshest head pose.
+        let latchAt = targetTime - poseLeadTime - 0.002
+        let wait = latchAt - CACurrentMediaTime()
+        if wait > 0, wait < 0.012 { Thread.sleep(forTimeInterval: wait) }
+        let t0 = CACurrentMediaTime()
         let orientation = mouseLook ? simulatedPose() : (poseProvider?(targetTime) ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
         let aspect = Double(size.width / max(size.height, 1))
         let proj = Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
@@ -158,8 +203,6 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { inflight.signal(); return }
         enc.setRenderPipelineState(pipeline)
 
-        var held: [CVMetalTexture] = []
-        let count = source?.screenCount ?? 2
         let key = MeshKey(layout: layout, count: count, aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 })
         if key != meshKey {
             meshKey = key
@@ -170,14 +213,14 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
                 }
             }
         }
+        enc.setFragmentSamplerState(sampler, index: 0)
         for (i, (buffer, vertexCount)) in meshBuffers.enumerated() {
-            let frame = source?.frame(for: i)
-            if let f = frame { held.append(f.0) }
-            var u = Uniforms(mvp: vp, tint: SIMD4(1, 1, 1, 1), edgeSoftness: 0.004, hasTexture: frame == nil ? 0 : 1)
+            let tex = i < screenTextures.count ? screenTextures[i] : nil
+            var u = Uniforms(mvp: vp, tint: SIMD4(1, 1, 1, 1), edgeSoftness: 0.004, hasTexture: tex == nil ? 0 : 1)
             enc.setVertexBuffer(buffer, offset: 0, index: 0)
             enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
             enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-            enc.setFragmentTexture(frame?.1 ?? dummyTexture, index: 0)
+            enc.setFragmentTexture(tex ?? dummyTexture, index: 0)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: vertexCount)
         }
         enc.endEncoding()

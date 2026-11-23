@@ -52,6 +52,8 @@ public final class HeadTracker: @unchecked Sendable {
     private var followTimeConstant: Double?
     private var smoother: OrientationSmoother?
     private var usingVehicle = false
+    /// Angular velocity averaged over a few ms, used only for prediction (single samples are noisy).
+    private var predictionRate = SIMD3<Double>.zero
     private var current = HeadPose.identity
     private var stats = Stats()
     private var rateWindowStart: Double = 0
@@ -113,7 +115,8 @@ public final class HeadTracker: @unchecked Sendable {
             if smoother != nil {
                 oriented = smoother!.filter(oriented, speed: simd_length(rate), dt: dt)
             }
-            current = HeadPose(orientation: oriented, angularVelocity: rate)
+            predictionRate += (rate - predictionRate) * min(1, dt / 0.006)
+            current = HeadPose(orientation: oriented, angularVelocity: predictionRate)
             lastHostTime = hostTime
 
             stats.samples += 1

@@ -377,3 +377,53 @@ import simd
         }
     }
 }
+
+/// `STILL_REPLAY=/path/still.txt swift test --filter StillJitter` — frame-to-frame view jitter while still.
+@Suite struct StillJitter {
+    @Test func analyzeStill() throws {
+        guard let path = ProcessInfo.processInfo.environment["STILL_REPLAY"] else { return }
+        var samples: [ImuSample] = []
+        for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+            let f = line.split(separator: " ").dropFirst().compactMap { Double($0) }
+            guard f.count == 7 else { continue }
+            samples.append(ImuSample(timestampNs: UInt64(f[0] * 1e9), gyro: SIMD3(Float(f[1]), Float(f[2]), Float(f[3])), accel: SIMD3(Float(f[4]), Float(f[5]), Float(f[6]))))
+        }
+        let pxPerDeg = 1920.0 / 46.0
+        // Raw gyro statistics (render frame).
+        let g = samples.map { AxisMap.xrealOne.gyro * SIMD3<Double>(Double($0.gyro.x), Double($0.gyro.y), Double($0.gyro.z)) }
+        let mean = g.reduce(SIMD3<Double>.zero, +) / Double(g.count)
+        let sd = (g.map { ($0 - mean) * ($0 - mean) }.reduce(SIMD3<Double>.zero, +) / Double(g.count)).squareRoot()
+        print(String(format: "STILL gyro mean %+.3f %+.3f %+.3f °/s  sd %.3f %.3f %.3f °/s", mean.x * 57.3, mean.y * 57.3, mean.z * 57.3, sd.x * 57.3, sd.y * 57.3, sd.z * 57.3))
+
+        for (label, extra) in [("prediction 20ms", 0.020), ("prediction 0", 0.0)] {
+            let t = HeadTracker()
+            let t0 = Double(samples[0].timestampNs) * 1e-9
+            var nextFrame = t0 + 1.0     // skip 1 s settling
+            var prev: simd_quatd?
+            var steps: [Double] = []
+            var yaws: [Double] = [], pitches: [Double] = []
+            for s in samples {
+                let ts = Double(s.timestampNs) * 1e-9
+                t.ingest(s, hostTime: ts)
+                while ts >= nextFrame {
+                    let q = t.pose(at: nextFrame + 0.004 + extra).predicted   // ~vsync lead + extra
+                    if let p = prev { steps.append((q * p.inverse).angle * 180 / .pi * pxPerDeg) }
+                    let f = q.act(Frame.forward)
+                    yaws.append(atan2(-f.x, -f.z) * 180 / .pi * pxPerDeg); pitches.append(asin(f.y) * 180 / .pi * pxPerDeg)
+                    prev = q
+                    nextFrame += 1.0 / 120
+                }
+            }
+            let ss = steps.sorted()
+            func p2p(_ a: [Double]) -> Double { a.max()! - a.min()! }
+            // High-frequency jitter: deviation from 0.25 s moving average.
+            func hf(_ a: [Double]) -> Double {
+                var out: [Double] = []; let w = 30
+                for i in w..<a.count { let m = a[(i - w)..<i].reduce(0, +) / Double(w); out.append(abs(a[i] - m)) }
+                return out.sorted()[out.count * 95 / 100]
+            }
+            print(String(format: "STILL %@: frame step median %.2f px p95 %.2f px max %.2f px | HF jitter p95 yaw %.2f px pitch %.2f px | drift p2p yaw %.1f px pitch %.1f px",
+                         label, ss[ss.count / 2], ss[ss.count * 95 / 100], ss.last!, hf(yaws), hf(pitches), p2p(yaws), p2p(pitches)))
+        }
+    }
+}

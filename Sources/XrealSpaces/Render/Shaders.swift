@@ -18,15 +18,12 @@ vertex VOut screen_vertex(const device Vertex *verts [[buffer(0)]],
 
 fragment float4 screen_fragment(VOut in [[stage_in]],
                                 constant Uniforms &u [[buffer(1)]],
-                                texture2d<float> tex [[texture(0)]]) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
+                                texture2d<float> tex [[texture(0)]],
+                                sampler s [[sampler(0)]]) {
     float4 c;
     if (u.hasTexture != 0) {
-        // The captured texture is usually ~2x larger than its footprint on the glasses.
-        // A 4-tap rotated-grid filter across the pixel footprint reduces text shimmer.
-        float2 dx = dfdx(in.uv) * 0.25, dy = dfdy(in.uv) * 0.25;
-        c = (tex.sample(s, in.uv + dx + dy * 0.5) + tex.sample(s, in.uv - dx - dy * 0.5)
-           + tex.sample(s, in.uv + dy - dx * 0.5) + tex.sample(s, in.uv - dy + dx * 0.5)) * 0.25;
+        // Mipmapped, trilinear + anisotropic: stable text under sub-pixel motion.
+        c = tex.sample(s, in.uv);
     } else {
         // Placeholder: dark panel with a grid so layout and tracking are visible without capture.
         float2 g = abs(fract(in.uv * float2(16, 9)) - 0.5);
