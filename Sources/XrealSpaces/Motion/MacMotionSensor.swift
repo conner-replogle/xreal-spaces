@@ -16,6 +16,7 @@ final class MacMotionSensor {
     var reportIntervalMicros = 2500
     private(set) var gyroRate = 0.0
     private var lastGyroRad = SIMD3<Double>.zero
+    private var loggedRate = false
     private(set) var isRunning = false
 
     private var manager: IOHIDManager?
@@ -110,8 +111,12 @@ final class MacMotionSensor {
             lastGyroTime = now
             lastGyroRad = w
             rateCount += 1
+            if rateStart == 0 { rateStart = now; rateCount = 0 }
             if now - rateStart >= 1 {
+                let first = !loggedRate
+                loggedRate = true
                 gyroRate = Double(rateCount) / (now - rateStart); rateCount = 0; rateStart = now
+                if first { Log.info("macimu", String(format: "gyro rate %.0f Hz (requested %d µs)", gyroRate, reportIntervalMicros)) }
             }
             return lastAccel
         }
