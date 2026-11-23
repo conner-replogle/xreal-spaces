@@ -23,6 +23,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var previewWindow: NSWindow?
     private var glassesWindow: NSWindow?
     private var hotKey: HotKey?
+    private var stopHotKey: HotKey?
+    private var statusMessage = ""
+    private var unmirrorAttempts = 0
     private var imuState = "off"
     private var imuStarted = false
     private var renderStats = ""
@@ -53,6 +56,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         // ⌃⌥R = recenter, ⌃⌥P = toggle preview window.
         hotKey = HotKey(keyCode: UInt32(kVK_ANSI_R), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.recenter() }
+        }
+        // ⌃⌥X = emergency stop: take the 3D view off the glasses immediately.
+        stopHotKey = HotKey(keyCode: UInt32(kVK_ANSI_X), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.userStopped = true
+                self.stopGlasses()
+                self.statusMessage = "Stopped (⌃⌥X). Use the menu to show screens again."
+                Log.info("app", "emergency stop")
+            }
         }
 
         imu.onSample = { [tracker, recorder] s, t in
@@ -160,6 +173,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     @objc private func screensChanged() {
         Log.info("app", "screen parameters changed")
         logDisplays()
+        if glassesTarget() == nil {
+            // Glasses unplugged: the next plug-in starts fresh even after an emergency stop.
+            userStopped = false
+            unmirrorAttempts = 0
+            statusMessage = ""
+        }
         if glassesWindow == nil, GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil, !args.contains("--preview") {
             // Glasses plugged in.
             startGlasses()
@@ -181,15 +200,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         return GlassesLink.findGlassesDisplay(excluding: displays.displayIDs)?.id
     }
 
+    /// Set by the emergency stop / menu so plugging events don't immediately restart rendering.
+    private var userStopped = false
+
     private func startGlasses() {
-        guard glassesWindow == nil else { return }
-        guard let id = glassesTarget(), let screen = GlassesLink.screen(for: id) else {
-            alert("Glasses display not found", "Plug in the XREAL glasses and make sure they are set to extend (not mirror) the desktop in System Settings → Displays.")
+        guard glassesWindow == nil, !userStopped else { return }
+        guard let id = glassesTarget() else {
+            statusMessage = "Glasses display not found"
             return
         }
-        if CGDisplayIsInMirrorSet(id) != 0 {
-            alert("Glasses are mirroring", "Set the glasses to \"Extended display\" in System Settings → Displays so XREAL Spaces can draw on them.")
+        // The glasses must be their own display. If macOS mirrors them, switch to extended for this
+        // session (never draw on a mirrored display: that would cover the MacBook screen too).
+        if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsMain(id) != 0 {
+            guard unmirrorAttempts < 3 else {
+                statusMessage = "Glasses are mirroring: set them to Extended in System Settings → Displays"
+                Log.info("app", statusMessage)
+                return
+            }
+            unmirrorAttempts += 1
+            makeGlassesExtended(id)
+            // screensChanged will call startGlasses again; also retry in case no notification arrives.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startGlasses() }
+            return
         }
+        guard isSafeToCover(id), let screen = GlassesLink.screen(for: id) else {
+            statusMessage = "Not drawing: the glasses display is not safely separate from your screen"
+            Log.info("app", "\(statusMessage) (display \(id))")
+            return
+        }
+        unmirrorAttempts = 0
+        statusMessage = ""
         // Note: the `screen:` initializer treats contentRect as screen-relative, so place it explicitly below.
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: screen.frame.size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.level = .screenSaver
@@ -210,6 +250,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         restartCaptures()
         logGlassesGeometry()
         startImu()
+    }
+
+    /// Never cover the built-in, the main display, or anything mirrored; require another usable screen.
+    private func isSafeToCover(_ id: CGDirectDisplayID) -> Bool {
+        guard CGDisplayIsBuiltin(id) == 0, CGDisplayIsMain(id) == 0, CGDisplayIsInMirrorSet(id) == 0 else { return false }
+        let others = GlassesLink.activeDisplays().filter { $0.id != id && !displays.isOurs($0.id) && $0.vendor != VirtualDisplayManager.vendorID }
+        return !others.isEmpty
+    }
+
+    /// Turns off mirroring involving the glasses and makes the built-in display main (this session only).
+    private func makeGlassesExtended(_ glasses: CGDirectDisplayID) {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &ids, &count)
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return }
+        for d in ids where CGDisplayIsInMirrorSet(d) != 0 || d == glasses {
+            CGConfigureDisplayMirrorOfDisplay(config, d, kCGNullDirectDisplay)
+        }
+        if let builtin = ids.first(where: { CGDisplayIsBuiltin($0) != 0 }) {
+            // Main display = the one at the origin; put the glasses to its left.
+            CGConfigureDisplayOrigin(config, builtin, 0, 0)
+            CGConfigureDisplayOrigin(config, glasses, -Int32(CGDisplayPixelsWide(glasses)), 0)
+        }
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        Log.info("app", "switched glasses \(glasses) from mirroring to extended: \(err.rawValue)")
     }
 
     private func logGlassesGeometry() {
@@ -304,7 +371,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     @objc private func toggleGlasses() {
-        if glassesWindow == nil { startGlasses() } else { stopGlasses() }
+        if glassesWindow == nil {
+            userStopped = false
+            unmirrorAttempts = 0
+            startGlasses()
+        } else {
+            userStopped = true
+            stopGlasses()
+        }
     }
 
     @objc private func setScreenCount(_ sender: NSMenuItem) {
@@ -402,6 +476,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         menu.addItem(disabled(usb.isEmpty ? "Glasses: not connected" : "Glasses: \(usb.map(\.name).joined(separator: ", "))"))
         menu.addItem(disabled(String(format: "Head tracking: %@%@", imuState, st.sampleRate > 0 ? String(format: " · %.0f Hz", st.sampleRate) : "")))
         if !renderStats.isEmpty { menu.addItem(disabled("Render: \(renderStats)")) }
+        if !statusMessage.isEmpty { menu.addItem(disabled("⚠︎ \(statusMessage)")) }
         if macMotion.isRunning {
             let m = macMotion.snapshot
             let car = tracker.carStats
@@ -412,6 +487,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
         menu.addItem(.separator())
         menu.addItem(item(glassesWindow == nil ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
+        let stop = item("Emergency stop: ⌃⌥X", #selector(toggleGlasses))
+        stop.isEnabled = false
+        menu.addItem(stop)
         let rc = item("Recenter", #selector(recenter))
         rc.keyEquivalent = "r"; rc.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(rc)
