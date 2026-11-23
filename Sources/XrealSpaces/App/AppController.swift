@@ -19,6 +19,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private let macMotion = MacMotionSensor()
     private let cursorGuard = CursorGuard()
     private let recorder = MotionRecorder()
+    private let windowRescuer = WindowRescuer()
     private var statusItem: NSStatusItem!
     private var previewWindow: NSWindow?
     private var glassesWindow: NSWindow?
@@ -369,6 +370,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         cursorGuard.blockedDisplay = id
         cursorGuard.fallbackDisplay = mirrorSourceID() ?? CGMainDisplayID()
         cursorGuard.start()
+        // Windows that open on the (covered) glasses display get moved to the MacBook screen.
+        windowRescuer.hiddenDisplay = id
+        windowRescuer.targetDisplay = mirrorSourceID() ?? CGMainDisplayID()
+        windowRescuer.onUnmovable = { [weak self] apps in
+            self?.statusMessage = "Hidden window(s) from \(apps.joined(separator: ", ")) — allow Accessibility so XREAL Spaces can move them"
+        }
+        windowRescuer.start()
         startWatchdog()
         if settings.outputMode == .glassesAnchored { startAutoRecenter() }
         restartCaptures()
@@ -405,6 +413,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         autoRecenterTimer = nil
         cursorGuard.stop()
         cursorGuard.blockedDisplay = nil
+        windowRescuer.stop()
         (glassesWindow?.contentView as? SpaceView)?.stop()
         glassesWindow?.orderOut(nil)
         glassesWindow = nil
@@ -734,6 +743,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
     }
 
+    @objc private func openAccessibilitySettings() {
+        windowRescuer.requestPermission()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
+
     @objc private func openLog() {
         NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/XrealSpaces.log"))
     }
@@ -774,6 +788,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         menu.addItem(disabled("Emergency stop: ⌃⌥X"))
         if !CGPreflightScreenCaptureAccess() {
             menu.addItem(item("Grant Screen Recording Permission…", #selector(openScreenRecordingSettings)))
+        }
+        if !WindowRescuer.isTrusted {
+            menu.addItem(item("Allow Accessibility (rescues hidden windows)…", #selector(openAccessibilitySettings)))
         }
         menu.addItem(.separator())
 
