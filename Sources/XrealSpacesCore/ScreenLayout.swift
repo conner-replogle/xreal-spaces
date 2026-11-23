@@ -18,13 +18,16 @@ public struct ScreenLayout: Sendable, Equatable, Codable {
     public var curvature: Double = 1
     /// Vertical offset of the screen centres, degrees (positive = up).
     public var elevationDegrees: Double = 0
+    /// Screen placed straight ahead; the others continue to its right. nil = centre the whole row.
+    public var focusIndex: Int? = 0
 
     public init() {}
 
-    /// Azimuth (radians, positive = to the right) of screen `index` out of `count`, centred on 0.
+    /// Azimuth (radians, positive = to the right) of screen `index` out of `count`.
     public func centerAzimuth(index: Int, count: Int) -> Double {
         let step = (screenSpanDegrees + gapDegrees) * .pi / 180
-        return (Double(index) - Double(count - 1) / 2) * step
+        let anchor = focusIndex.map { Double(min(max($0, 0), count - 1)) } ?? Double(count - 1) / 2
+        return (Double(index) - anchor) * step
     }
 
     /// Triangle-strip mesh for one screen. `aspect` = height / width of the screen content.

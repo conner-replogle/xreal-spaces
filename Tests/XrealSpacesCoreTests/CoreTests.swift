@@ -105,8 +105,15 @@ import simd
 }
 
 @Suite struct LayoutTests {
-    @Test func twoScreensAreSymmetric() {
+    @Test func focusedScreenIsStraightAhead() {
         let l = ScreenLayout()
+        #expect(l.centerAzimuth(index: 0, count: 2) == 0)
+        #expect(l.centerAzimuth(index: 1, count: 2) > 0)
+    }
+
+    @Test func twoScreensAreSymmetric() {
+        var l = ScreenLayout()
+        l.focusIndex = nil
         #expect(abs(l.centerAzimuth(index: 0, count: 2) + l.centerAzimuth(index: 1, count: 2)) < 1e-12)
         #expect(abs(l.centerAzimuth(index: 1, count: 2) - 21 * .pi / 180) < 1e-9)
     }
@@ -188,36 +195,119 @@ import simd
         // Counter-clockwise turn (raw +z) = turning left = +y rotation in render frame.
         let w = MacIMU.gyro(raw: SIMD3(0, 0, 65536 * 90))
         #expect(abs(w.y - .pi / 2) < 1e-9)
-        // Front edge up (raw gyro -x) tilts the screen-side down: render rotation about +x is negative.
         #expect(MacIMU.gyro(raw: SIMD3(-65536, 0, 0)).x < 0)
     }
 
-    @Test func yawFromTiltedDevice() {
-        var v = VehicleYawEstimator()
-        // Device tilted 30° about x; vehicle turns left at 20°/s about world up for 3 s.
-        let tilt = simd_quatd(angle: 30 * .pi / 180, axis: SIMD3(1, 0, 0))
-        let upBody = tilt.inverse.act(SIMD3(0, 1, 0))
-        let rate = 20 * Double.pi / 180
-        for _ in 0..<3000 { v.update(gyro: upBody * 0, accel: upBody * g, dt: 0.001) }   // settle gravity
-        for _ in 0..<3000 { v.update(gyro: upBody * rate, accel: upBody * g, dt: 0.001) }
-        #expect(abs(v.yaw - 60 * .pi / 180) < 0.02)
+    /// Simulated drive: car yaws through a turn, pitches/rolls over bumps and brakes hard, with the laptop
+    /// mounted tilted and the head rigidly riding along (turned 10° right of the laptop).
+    func simulate(seconds: Double, headRelativeRate: SIMD3<Double> = .zero,
+                  step: (_ t: Double, _ wHead: SIMD3<Double>, _ fHead: SIMD3<Double>, _ wCar: SIMD3<Double>, _ fCar: SIMD3<Double>) -> Void) {
+        let dt = 0.001
+        let mountTilt = simd_quatd(angle: 0.35, axis: simd_normalize(SIMD3(1, 0, 0.4)))   // laptop tilted ~20° on the seat
+        var body = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)                                    // car body in world
+        var rel = simd_quatd(angle: -10 * .pi / 180, axis: SIMD3(0, 1, 0))                  // head relative to car body (level)
+        var t = 0.0
+        while t < seconds {
+            // Car motion in world: turn 0.5 rad/s for t in 1..3 s, bumps ±(0.3 rad/s) at 2 Hz, roll sway.
+            let wWorld = SIMD3(0.3 * sin(2 * .pi * 2 * t), (t > 1 && t < 3) ? 0.5 : 0, 0.2 * sin(2 * .pi * 1.3 * t))
+            // Braking 0.4 g along the car's forward direction for 2..4 s, cornering force during the turn.
+            var aWorld = SIMD3<Double>.zero
+            if t > 2 && t < 4 { aWorld += body.act(SIMD3(0, 0, 1)) * 0.4 * g }
+            if t > 1 && t < 3 { aWorld += body.act(SIMD3(1, 0, 0)) * 0.3 * g }
+            let fWorld = SIMD3(0, g, 0) + aWorld
+            let car = body * mountTilt
+            let head = body * rel
+            let wCar = car.inverse.act(wWorld)
+            let wHead = head.inverse.act(wWorld) + headRelativeRate
+            step(t, wHead, head.inverse.act(fWorld), wCar, car.inverse.act(fWorld))
+            body = simd_normalize(simd_quatd(angle: simd_length(wWorld) * dt, axis: simd_length(wWorld) > 0 ? simd_normalize(wWorld) : SIMD3(0, 1, 0)) * body)
+            if simd_length(headRelativeRate) > 0 {
+                rel = simd_normalize(rel * simd_quatd(angle: simd_length(headRelativeRate) * dt, axis: simd_normalize(headRelativeRate)))
+            }
+            t += dt
+        }
     }
 
-    @Test func vehicleTurnIsCancelled() {
-        let t = HeadTracker(axisMap: .identity)
-        var ts: UInt64 = 1_000_000
-        var carYaw = 0.0
-        let rate = 30 * Double.pi / 180
-        for i in 0..<3000 {
-            ts += 1_000_000
-            // Car (and head with it) turns left; head does not move relative to the car.
-            let turning = i > 100
-            if turning { carYaw += rate * 0.001 }
-            t.setVehicleYaw(carYaw, rate: turning ? rate : 0)
-            t.ingest(ImuSample(timestampNs: ts, gyro: SIMD3(0, turning ? Float(rate) : 0, 0), accel: SIMD3(0, Float(g), 0)), hostTime: Double(ts) * 1e-9)
+    @Test func relativeOrientationIgnoresTurnsBumpsAndBraking() {
+        var f = RelativeOrientationFilter()
+        var q0: simd_quatd?
+        var worst = 0.0
+        simulate(seconds: 6) { t, wh, fh, wc, fc in
+            f.update(headGyro: wh, headAccel: fh, carGyro: wc, carAccel: fc, dt: 0.001)
+            if t > 0.2 {
+                if q0 == nil { q0 = f.q }
+                worst = max(worst, (f.q * q0!.inverse).angle * 180 / .pi)
+            }
         }
-        let fwd = t.pose(at: 0).pose.orientation.act(Frame.forward)
-        #expect(simd_distance(fwd, Frame.forward) < 0.01)   // still looking at the screens
+        // < 1°: the startup head-vs-laptop yaw offset is unknown, so bumps cause tiny transient corrections.
+        #expect(worst < 1.0, "relative orientation moved \(worst)°")
+    }
+
+    @Test func headTurnInsideTurningCarIsTracked() {
+        var f = RelativeOrientationFilter()
+        var start: simd_quatd?
+        simulate(seconds: 2, headRelativeRate: SIMD3(0, 0.35, 0)) { t, wh, fh, wc, fc in
+            f.update(headGyro: wh, headAccel: fh, carGyro: wc, carAccel: fc, dt: 0.001)
+            if start == nil, t > 0.0005 { start = f.q }
+        }
+        let turned = (start!.inverse * f.q).angle * 180 / .pi
+        #expect(abs(turned - 0.35 * 2 * 180 / .pi) < 1.5)
+    }
+
+    @Test func trackerInVehicleModeKeepsScreensStill() {
+        let tracker = HeadTracker(axisMap: .identity)
+        tracker.setVehicleMode(true)
+        var ts: UInt64 = 1_000_000
+        var worst = 0.0
+        var carTick = 0
+        simulate(seconds: 6) { t, wh, fh, wc, fc in
+            ts += 1_000_000
+            carTick += 1
+            if carTick % 10 == 0 { tracker.ingestCar(gyro: wc, accel: fc, hostTime: t) }   // MacBook at 100 Hz
+            tracker.ingest(ImuSample(timestampNs: ts, gyro: SIMD3<Float>(wh), accel: SIMD3<Float>(fh)), hostTime: t)
+            if t > 0.5 {
+                let o = tracker.pose(at: t).pose.orientation
+                let fwd = o.act(Frame.forward)
+                let dev = acos(min(1, simd_dot(fwd, Frame.forward))) * 180 / .pi
+                worst = max(worst, dev)
+            }
+        }
+        #expect(worst < 1.5, "screens moved \(worst)°")
+    }
+
+    @Test func worldModeWouldBounce() {
+        // Same drive without vehicle compensation: the screens swing a lot (sanity check of the scenario).
+        let tracker = HeadTracker(axisMap: .identity)
+        var ts: UInt64 = 1_000_000
+        var worst = 0.0
+        simulate(seconds: 6) { t, wh, fh, _, _ in
+            ts += 1_000_000
+            tracker.ingest(ImuSample(timestampNs: ts, gyro: SIMD3<Float>(wh), accel: SIMD3<Float>(fh)), hostTime: t)
+            if t > 0.5 {
+                let fwd = tracker.pose(at: t).pose.orientation.act(Frame.forward)
+                worst = max(worst, acos(min(1, simd_dot(fwd, Frame.forward))) * 180 / .pi)
+            }
+        }
+        #expect(worst > 20)
+    }
+
+    @Test func smootherDampsJitterButFollowsTurns() {
+        var sm = OrientationSmoother()
+        var maxJitter = 0.0
+        for i in 0..<2000 {
+            let noise = simd_quatd(angle: 0.004 * sin(Double(i) * 1.7), axis: SIMD3(1, 0, 0))   // ±0.23° buzz
+            let out = sm.filter(noise, speed: 0.01, dt: 0.001)
+            if i > 500 { maxJitter = max(maxJitter, out.angle) }
+        }
+        #expect(maxJitter < 0.0015)
+        // Fast turn: within 50 ms of a 90°/s turn the lag stays small.
+        var q = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+        var out = q
+        for _ in 0..<200 {
+            q = simd_normalize(q * simd_quatd(angle: .pi / 2 * 0.001, axis: SIMD3(0, 1, 0)))
+            out = sm.filter(q, speed: .pi / 2, dt: 0.001)
+        }
+        #expect((out.inverse * q).angle * 180 / .pi < 2)
     }
 
     @Test func travelModeRecenters() {
@@ -228,35 +318,11 @@ import simd
             for _ in 0..<n { ts += 1_000_000; t.ingest(ImuSample(timestampNs: ts, gyro: SIMD3(0, gy, 0), accel: SIMD3(0, Float(g), 0)), hostTime: Double(ts) * 1e-9) }
         }
         feed(0, 10)
-        feed(Float.pi / 4, 1000)                       // turn 45° left and stay
+        feed(Float.pi / 4, 1000)
         let after = HeadTracker.yaw(of: t.pose(at: 0).pose.orientation)
-        feed(0, 15000)                                 // 15 s later the screens followed
+        feed(0, 15000)
         let later = HeadTracker.yaw(of: t.pose(at: 0).pose.orientation)
         #expect(after > 0.3)
         #expect(abs(later) < 0.01)
-    }
-}
-
-/// `MAC_REPLAY=/path/mac_motion.txt swift test --filter MacReplay` (lines: "t a|g x y z").
-@Suite struct MacReplayTests {
-    @Test func replayMacCapture() throws {
-        guard let path = ProcessInfo.processInfo.environment["MAC_REPLAY"] else { return }
-        var v = VehicleYawEstimator()
-        var accel = SIMD3<Double>(0, 9.8, 0)
-        var lastT: Double?
-        var nextPrint = 0.0
-        var t0: Double?
-        for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
-            let f = line.split(separator: " ")
-            guard f.count == 5, let t = Double(f[0]), let x = Int32(f[2]), let y = Int32(f[3]), let z = Int32(f[4]) else { continue }
-            if t0 == nil { t0 = t }
-            if f[1] == "a" { accel = MacIMU.accel(raw: SIMD3(x, y, z)); continue }
-            if let l = lastT { v.update(gyro: MacIMU.gyro(raw: SIMD3(x, y, z)), accel: accel, dt: t - l) }
-            lastT = t
-            if t - t0! >= nextPrint {
-                nextPrint += 1
-                print(String(format: "t=%4.1f vehicle yaw %+7.1f° rate %+6.1f°/s up %+.2f %+.2f %+.2f", t - t0!, v.yaw * 180 / .pi, v.yawRate * 180 / .pi, v.up.x, v.up.y, v.up.z))
-            }
-        }
     }
 }

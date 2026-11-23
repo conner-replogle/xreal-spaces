@@ -37,10 +37,18 @@ public final class HeadTracker: @unchecked Sendable {
     private var lastHostTime: Double = 0
     private var referenceYaw = 0.0
     private var needsRecenter = true
-    // Vehicle compensation / slow follow.
-    private var vehicleYaw = 0.0
-    private var vehicleYawRate = 0.0
+    // Vehicle compensation (head relative to the MacBook), slow follow, smoothing.
+    private var vehicleEnabled = false
+    private var relative = RelativeOrientationFilter()
+    private var mount = MountEstimator()
+    private var carBias = GyroBiasEstimator()
+    private var carGyro = SIMD3<Double>.zero
+    private var carAccel = SIMD3<Double>(0, 9.80665, 0)
+    private var carHostTime = -1.0
+    private var lastCarHostTime: Double?
     private var followTimeConstant: Double?
+    private var smoother: OrientationSmoother?
+    private var usingVehicle = false
     private var current = HeadPose.identity
     private var stats = Stats()
     private var rateWindowStart: Double = 0
@@ -70,20 +78,39 @@ public final class HeadTracker: @unchecked Sendable {
             let accel = axisMap.accel * rawA
             let w = biasEstimator.process(gyro: gyro, accel: accel, dt: dt)
             filter.update(gyro: w, accel: accel, dt: dt)
-            // Remove the vehicle's heading (zero unless vehicle mode feeds it).
-            let vehicle = simd_quatd(angle: vehicleYaw, axis: Frame.up)
-            let compensated = simd_normalize(vehicle.inverse * filter.orientation)
-            let headYaw = Self.yaw(of: compensated)
+
+            // Base orientation: head relative to the car (vehicle mode with fresh MacBook data) or to the world.
+            let carFresh = vehicleEnabled && hostTime - carHostTime < 0.25
+            var base = filter.orientation
+            var rate = w
+            if carFresh {
+                relative.update(headGyro: w, headAccel: accel, carGyro: carGyro, carAccel: carAccel, dt: dt)
+                if relative.isInitialized {
+                    base = simd_normalize(mount.levelling * relative.q)
+                    rate = relative.relativeRate(headGyro: w, carGyro: carGyro)
+                }
+            }
+            if carFresh != usingVehicle {
+                // Frames differ between world and vehicle references: re-anchor on switch.
+                usingVehicle = carFresh
+                needsRecenter = true
+                smoother?.reset()
+            }
+
+            let headYaw = Self.yaw(of: base)
             if needsRecenter && filter.isInitialized {
                 referenceYaw = headYaw
                 needsRecenter = false
+                smoother?.reset()
             } else if let tau = followTimeConstant, tau > 0 {
                 referenceYaw += Self.wrap(headYaw - referenceYaw) * min(1, dt / tau)
             }
             let reference = simd_quatd(angle: referenceYaw, axis: Frame.up)
-            // Angular velocity relative to the vehicle, in head frame (for prediction).
-            let vehicleRateBody = filter.orientation.inverse.act(Frame.up * vehicleYawRate)
-            current = HeadPose(orientation: simd_normalize(reference.inverse * compensated), angularVelocity: w - vehicleRateBody)
+            var oriented = simd_normalize(reference.inverse * base)
+            if smoother != nil {
+                oriented = smoother!.filter(oriented, speed: simd_length(rate), dt: dt)
+            }
+            current = HeadPose(orientation: oriented, angularVelocity: rate)
             lastHostTime = hostTime
 
             stats.samples += 1
@@ -101,9 +128,36 @@ public final class HeadTracker: @unchecked Sendable {
         }
     }
 
-    /// Vehicle heading from the MacBook IMU (radians, positive = left) and its rate (rad/s).
-    public func setVehicleYaw(_ yaw: Double, rate: Double) {
-        lock.withLock { vehicleYaw = yaw; vehicleYawRate = rate }
+    /// Feed one MacBook IMU sample (render convention, gyro rad/s, specific force m/s²).
+    public func ingestCar(gyro: SIMD3<Double>, accel: SIMD3<Double>, hostTime: Double) {
+        lock.withLock {
+            let dt = lastCarHostTime.map { min(max(hostTime - $0, 0), 0.1) } ?? 0.01
+            lastCarHostTime = hostTime
+            carGyro = carBias.process(gyro: gyro, accel: accel, dt: dt)
+            carAccel = accel
+            mount.update(carAccel: accel, carGyro: carGyro, dt: dt)
+            carHostTime = hostTime
+        }
+    }
+
+    /// Vehicle mode: render the head relative to the MacBook (all axes) when its data is fresh.
+    public func setVehicleMode(_ on: Bool) {
+        lock.withLock {
+            vehicleEnabled = on
+            relative.reset()
+            mount = MountEstimator()
+            lastCarHostTime = nil
+            carHostTime = -1
+        }
+    }
+
+    /// Jitter smoothing (One-Euro on orientation); nil = off.
+    public func setSmoothing(minCutoff: Double?, beta: Double = 4) {
+        lock.withLock { smoother = minCutoff.map { OrientationSmoother(minCutoff: $0, beta: beta) } }
+    }
+
+    public var carStats: (calibrated: Bool, mountUp: SIMD3<Double>, active: Bool) {
+        lock.withLock { (carBias.hasEstimate, mount.up, usingVehicle) }
     }
 
     /// Slowly re-center yaw toward the current heading with this time constant (seconds); nil = off.
@@ -119,6 +173,8 @@ public final class HeadTracker: @unchecked Sendable {
     public func resetFusion() {
         lock.withLock {
             filter.reset()
+            relative.reset()
+            smoother?.reset()
             lastTimestampNs = nil
             needsRecenter = true
         }

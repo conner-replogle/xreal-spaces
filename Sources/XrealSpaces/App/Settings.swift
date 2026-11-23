@@ -3,7 +3,10 @@ import XrealSpacesCore
 
 /// Persistent user settings (UserDefaults, JSON-encoded).
 struct Settings: Codable, Equatable {
-    var screenCount = 2
+    /// Show the MacBook's own screen in the glasses (straight ahead).
+    var mirrorMainDisplay = true
+    /// Extra virtual screens, created only while the glasses are showing them.
+    var screenCount = 1
     var pointsWide = 1920
     var pointsHigh = 1080
     var hiDPI = true
@@ -21,10 +24,12 @@ struct Settings: Codable, Equatable {
     var travelFollowSeconds = 8.0
     /// Vehicle mode: very slow re-center that absorbs residual drift, seconds.
     var vehicleDriftSeconds = 90.0
+    /// Jitter smoothing in car/travel modes: One-Euro minimum cutoff, Hz (nil = off).
+    var smoothingMinCutoff: Double? = 1.2
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
-    private static let key = "settings.v1"
+    private static let key = "settings.v2"
 
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }

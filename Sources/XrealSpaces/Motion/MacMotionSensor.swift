@@ -10,9 +10,12 @@ import XrealSpacesCore
 final class MacMotionSensor {
     private static let usageAccel = 3, usageGyro = 9
 
-    var onUpdate: ((_ yaw: Double, _ rate: Double) -> Void)?
-    private(set) var estimator = VehicleYawEstimator()
+    /// Gyro (rad/s) and specific force (m/s²) in render convention, host time (CACurrentMediaTime).
+    var onSample: ((_ gyro: SIMD3<Double>, _ accel: SIMD3<Double>, _ hostTime: Double) -> Void)?
+    /// Requested report interval, microseconds (the SPU may clamp it).
+    var reportIntervalMicros = 2500
     private(set) var gyroRate = 0.0
+    private var lastGyroRad = SIMD3<Double>.zero
     private(set) var isRunning = false
 
     private var manager: IOHIDManager?
@@ -26,20 +29,20 @@ final class MacMotionSensor {
     private var rateStart = 0.0
     private let lock = NSLock()
 
-    var snapshot: (rate: Double, yaw: Double, yawRate: Double, calibrated: Bool) {
-        lock.withLock { (gyroRate, estimator.yaw, estimator.yawRate, estimator.biasCalibrated) }
+    var snapshot: (rate: Double, turnRate: Double) {
+        lock.withLock { (gyroRate, lastGyroRad.y) }
     }
 
     /// Returns false when the sensors are not present.
     @discardableResult
     func start() -> Bool {
         guard !isRunning else { return true }
-        guard Self.setSensorsEnabled(true) > 0 else {
+        guard Self.setSensorsEnabled(true, intervalMicros: reportIntervalMicros) > 0 else {
             Log.info("macimu", "no SPU accel/gyro found")
             return false
         }
         isRunning = true
-        lock.withLock { estimator = VehicleYawEstimator(); lastAccel = nil; lastGyroTime = nil }
+        lock.withLock { lastAccel = nil; lastGyroTime = nil }
         let t = Thread { [weak self] in self?.runThread() }
         t.name = "mac-imu"
         t.qualityOfService = .userInteractive
@@ -102,21 +105,22 @@ final class MacMotionSensor {
             lock.withLock { lastAccel = MacIMU.accel(raw: raw) }
             return
         }
-        let (yaw, rate): (Double, Double) = lock.withLock {
-            if let last = lastGyroTime, let a = lastAccel {
-                estimator.update(gyro: MacIMU.gyro(raw: raw), accel: a, dt: now - last)
-            }
+        let w = MacIMU.gyro(raw: raw)
+        let a: SIMD3<Double>? = lock.withLock {
             lastGyroTime = now
+            lastGyroRad = w
             rateCount += 1
-            if now - rateStart >= 1 { gyroRate = Double(rateCount) / (now - rateStart); rateCount = 0; rateStart = now }
-            return (estimator.yaw, estimator.yawRate)
+            if now - rateStart >= 1 {
+                gyroRate = Double(rateCount) / (now - rateStart); rateCount = 0; rateStart = now
+            }
+            return lastAccel
         }
-        onUpdate?(yaw, rate)
+        if let a { onSample?(w, a, now) }
     }
 
     /// Powers the SPU accel + gyro on/off. Returns the number of sensors configured.
     @discardableResult
-    static func setSensorsEnabled(_ on: Bool) -> Int {
+    static func setSensorsEnabled(_ on: Bool, intervalMicros: Int = 10000) -> Int {
         var it: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSPUHIDDriver"), &it) == KERN_SUCCESS else { return 0 }
         defer { IOObjectRelease(it) }
@@ -128,7 +132,7 @@ final class MacMotionSensor {
             let v = on ? 1 : 0
             var ok = IORegistryEntrySetCFProperty(s, "SensorPropertyReportingState" as CFString, v as CFNumber) == KERN_SUCCESS
             ok = IORegistryEntrySetCFProperty(s, "SensorPropertyPowerState" as CFString, v as CFNumber) == KERN_SUCCESS && ok
-            if on { ok = IORegistryEntrySetCFProperty(s, "ReportInterval" as CFString, 10000 as CFNumber) == KERN_SUCCESS && ok }
+            if on { ok = IORegistryEntrySetCFProperty(s, "ReportInterval" as CFString, intervalMicros as CFNumber) == KERN_SUCCESS && ok }
             if ok { n += 1 }
         }
         return n

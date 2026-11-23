@@ -5,8 +5,8 @@ import simd
 public enum MotionMode: String, Sendable, Codable, CaseIterable {
     /// Screens fixed relative to the outside world (desk use).
     case world
-    /// Screens fixed relative to the vehicle: the MacBook's gyro measures the car's turning,
-    /// which is removed from the head pose. The MacBook must sit still relative to the car.
+    /// Screens fixed relative to the vehicle: the head is tracked relative to the MacBook's IMU on all
+    /// axes (turns, bumps, sway cancel). The MacBook must sit still relative to the car.
     case vehicle
     /// Screens slowly re-center toward where you face (no MacBook sensors needed).
     case travel
@@ -33,39 +33,3 @@ public enum MacIMU {
     }
 }
 
-/// Integrates the vehicle's heading from a device that is fixed to it (the MacBook).
-/// Only rotation about true vertical is tracked, so the device may sit at any tilt.
-public struct VehicleYawEstimator: Sendable {
-    /// Heading, radians, positive = turning left.
-    public private(set) var yaw = 0.0
-    public private(set) var yawRate = 0.0
-    public private(set) var up = SIMD3<Double>(0, 1, 0)
-    private var initialized = false
-    private var bias = GyroBiasEstimator()
-    /// Time constant of the gravity (up-vector) low-pass, seconds. Long, because car acceleration corrupts it.
-    public var upTimeConstant = 2.0
-    /// Time constant of the yaw-rate smoothing, seconds (removes lap jiggle; car turns are slow).
-    public var rateTimeConstant = 0.03
-
-    public init() {}
-
-    public var biasCalibrated: Bool { bias.hasEstimate }
-
-    public mutating func update(gyro: SIMD3<Double>, accel: SIMD3<Double>, dt: Double) {
-        guard dt > 0, dt < 0.2 else { return }
-        let n = simd_length(accel)
-        if n > 1e-3 {
-            let a = accel / n
-            if !initialized {
-                up = a
-                initialized = true
-            } else {
-                up = simd_normalize(up + (a - up) * min(1, dt / upTimeConstant))
-            }
-        }
-        let w = bias.process(gyro: gyro, accel: accel, dt: dt)
-        let rate = simd_dot(w, up)
-        yawRate += (rate - yawRate) * min(1, dt / rateTimeConstant)
-        yaw += yawRate * dt
-    }
-}

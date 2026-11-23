@@ -17,6 +17,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private let imu = ImuStream()
     private let control = ControlChannel()
     private let macMotion = MacMotionSensor()
+    private let cursorGuard = CursorGuard()
+    private let recorder = MotionRecorder()
     private var statusItem: NSStatusItem!
     private var previewWindow: NSWindow?
     private var glassesWindow: NSWindow?
@@ -27,7 +29,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private let args = CommandLine.arguments
 
     // MARK: ScreenSource
-    nonisolated var screenCount: Int { MainActor.assumeIsolated { captures.isEmpty ? settings.screenCount : captures.count } }
+    nonisolated var screenCount: Int { MainActor.assumeIsolated { captures.isEmpty ? settings.screenCount + (settings.mirrorMainDisplay ? 1 : 0) : captures.count } }
     nonisolated func frame(for index: Int) -> (CVMetalTexture, MTLTexture)? {
         MainActor.assumeIsolated { index < captures.count ? captures[index].currentFrame() : nil }
     }
@@ -53,8 +55,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             MainActor.assumeIsolated { self?.recenter() }
         }
 
-        imu.onSample = { [tracker] s, t in tracker.ingest(s, hostTime: t) }
-        macMotion.onUpdate = { [tracker] yaw, rate in tracker.setVehicleYaw(yaw, rate: rate) }
+        imu.onSample = { [tracker, recorder] s, t in
+            tracker.ingest(s, hostTime: t)
+            recorder.record("h", t, SIMD3(Double(s.gyro.x), Double(s.gyro.y), Double(s.gyro.z)),
+                            SIMD3(Double(s.accel.x), Double(s.accel.y), Double(s.accel.z)))
+        }
+        macMotion.onSample = { [tracker, recorder] w, a, t in
+            tracker.ingestCar(gyro: w, accel: a, hostTime: t)
+            recorder.record("c", t, w, a)
+        }
         if let i = args.firstIndex(of: "--motion"), i + 1 < args.count, let m = MotionMode(rawValue: args[i + 1]) {
             settings.motionMode = m
             settings.save()
@@ -68,7 +77,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
                                                           name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         if args.contains("--imu-probe") { startImuProbe(); return }
-        if !args.contains("--no-displays") { createDisplays() }
         if args.contains("--preview") { showPreview() }
         if args.contains("--glasses") || GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil && !args.contains("--preview") {
             startGlasses()
@@ -77,6 +85,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        recorder.stop()
+        cursorGuard.stop()
         macMotion.stop()
         imu.stop()
         control.close()
@@ -91,15 +101,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         displays.ensure(count: settings.screenCount, spec: spec)
         if displays.displayIDs != before { restartCaptures() }
         if displays.displayIDs.count < settings.screenCount {
-            // Creation fails while the display system is asleep; retry shortly (and on wake / screen changes).
+            // Creation fails while the display system is asleep; retry while the screens are wanted.
             Log.info("vdisplay", "only \(displays.displayIDs.count)/\(settings.screenCount) displays; retrying")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.createDisplays() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.screensWanted else { return }
+                self.createDisplays()
+            }
         }
+        if let g = glassesWindow.flatMap({ _ in glassesTarget() }) {
+            DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: g)
+        }
+    }
+
+    /// Virtual screens exist only while something shows them, so windows are never stranded.
+    private var screensWanted: Bool { glassesWindow != nil || previewWindow?.isVisible == true }
+
+    private func destroyDisplays() {
+        guard !displays.displayIDs.isEmpty || !captures.isEmpty else { return }
+        Log.info("vdisplay", "removing virtual screens (macOS moves their windows back)")
+        displays.destroyAll()
+        restartCaptures()
+    }
+
+    /// The real screen to show straight ahead: the built-in display, else the main display.
+    private func mirrorSourceID() -> CGDirectDisplayID? {
+        guard settings.mirrorMainDisplay else { return nil }
+        let glasses = glassesTarget()
+        let all = GlassesLink.activeDisplays().filter { $0.id != glasses && !displays.isOurs($0.id) && $0.vendor != VirtualDisplayManager.vendorID }
+        return (all.first(where: \.isBuiltin) ?? all.first(where: { $0.id == CGMainDisplayID() }) ?? all.first)?.id
     }
 
     private func restartCaptures() {
         let old = captures
-        captures = displays.displayIDs.map { DisplayCapture(displayID: $0, device: device) }
+        let sources = (screensWanted ? [mirrorSourceID()].compactMap { $0 } : []) + displays.displayIDs
+        captures = sources.map { DisplayCapture(displayID: $0, device: device) }
         let new = captures
         let fps = settings.refreshRate
         Task {
@@ -118,7 +153,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
 
     @objc private func screensDidWake() {
         Log.info("app", "screens woke")
-        if !args.contains("--no-displays") { createDisplays() }
+        if screensWanted { createDisplays() }
         if settings.motionMode == .vehicle, !macMotion.isRunning { applyMotionMode() }
     }
 
@@ -129,6 +164,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             // Glasses plugged in.
             startGlasses()
         } else if let w = glassesWindow, let target = glassesTarget(), let screen = GlassesLink.screen(for: target) {
+            cursorGuard.blockedDisplay = target
+            // Re-apply after macOS restores a remembered arrangement (no-op when already correct).
+            DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: target)
             w.setFrame(screen.frame, display: true)
             logGlassesGeometry()
         } else if glassesWindow != nil, glassesTarget() == nil {
@@ -166,6 +204,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         window.orderFrontRegardless()
         glassesWindow = window
         Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame)")
+        cursorGuard.blockedDisplay = id
+        cursorGuard.start()
+        createDisplays()
+        restartCaptures()
         logGlassesGeometry()
         startImu()
     }
@@ -183,9 +225,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     private func stopGlasses() {
+        cursorGuard.stop()
+        cursorGuard.blockedDisplay = nil
         (glassesWindow?.contentView as? SpaceView)?.stop()
         glassesWindow?.orderOut(nil)
         glassesWindow = nil
+        if !screensWanted { destroyDisplays() }
     }
 
     private func startImu() {
@@ -240,6 +285,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         w.makeKeyAndOrderFront(nil)
         NSApp.activate()
         previewWindow = w
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.previewWindow = nil
+                if !self.screensWanted { self.destroyDisplays() }
+            }
+        }
+        createDisplays()
+        restartCaptures()
     }
 
     // MARK: Actions
@@ -256,7 +310,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     @objc private func setScreenCount(_ sender: NSMenuItem) {
         settings.screenCount = sender.tag
         settings.save()
-        createDisplays()
+        if screensWanted { createDisplays() }
     }
 
     @objc private func setDistance(_ sender: NSMenuItem) {
@@ -284,22 +338,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private func applyMotionMode() {
         switch settings.motionMode {
         case .world:
-            macMotion.stop()
-            tracker.setVehicleYaw(0, rate: 0)
+            if !recorder.isRecording { macMotion.stop() }
+            tracker.setVehicleMode(false)
             tracker.setFollow(timeConstant: nil)
+            tracker.setSmoothing(minCutoff: nil)
         case .travel:
-            macMotion.stop()
-            tracker.setVehicleYaw(0, rate: 0)
+            if !recorder.isRecording { macMotion.stop() }
+            tracker.setVehicleMode(false)
             tracker.setFollow(timeConstant: settings.travelFollowSeconds)
+            tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
         case .vehicle:
+            tracker.setVehicleMode(true)
+            tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
             if macMotion.start() {
                 tracker.setFollow(timeConstant: settings.vehicleDriftSeconds)
             } else {
-                // No MacBook IMU: fall back to travel mode behaviour.
+                // No MacBook IMU: the tracker falls back to the world reference; add travel-style follow.
                 tracker.setFollow(timeConstant: settings.travelFollowSeconds)
             }
         }
         Log.info("motion", "mode \(settings.motionMode.rawValue)")
+    }
+
+    @objc private func toggleSmoothing() {
+        settings.smoothingMinCutoff = settings.smoothingMinCutoff == nil ? 1.2 : nil
+        settings.save()
+        applyMotionMode()
+    }
+
+    @objc private func toggleRecording() {
+        if recorder.isRecording {
+            recorder.stop()
+            Log.info("record", "saved \(recorder.url?.path ?? "?")")
+            applyMotionMode()   // may stop the MacBook sensors again
+        } else if let u = recorder.start() {
+            macMotion.start()   // record the MacBook stream in every mode
+            Log.info("record", "recording to \(u.path)")
+        }
     }
 
     @objc private func resetTracking() {
@@ -329,8 +404,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         if !renderStats.isEmpty { menu.addItem(disabled("Render: \(renderStats)")) }
         if macMotion.isRunning {
             let m = macMotion.snapshot
-            menu.addItem(disabled(String(format: "MacBook motion: %.0f Hz · heading %+.0f° · turning %+.1f°/s%@",
-                                         m.rate, m.yaw * 180 / .pi, m.yawRate * 180 / .pi, m.calibrated ? "" : " · calibrating (keep still)")))
+            let car = tracker.carStats
+            let tilt = acos(min(1, car.mountUp.y)) * 180 / .pi
+            menu.addItem(disabled(String(format: "MacBook motion: %.0f Hz · turning %+.1f°/s · laptop tilt %.0f°%@%@",
+                                         m.rate, m.turnRate * 180 / .pi, tilt, car.active ? " · compensating" : "",
+                                         car.calibrated ? "" : " · calibrating")))
         }
         menu.addItem(.separator())
         menu.addItem(item(glassesWindow == nil ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
@@ -340,7 +418,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         menu.addItem(item("Preview Window", #selector(showPreview)))
         menu.addItem(.separator())
 
-        menu.addItem(submenu("Screens", options: [(1, "1"), (2, "2"), (3, "3")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
+        menu.addItem(submenu("Extra Screens", options: [(0, "None (MacBook screen only)"), (1, "1"), (2, "2")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
         menu.addItem(submenu("Distance", options: [(100, "Near (1.0 m)"), (150, "Medium (1.5 m)"), (220, "Far (2.2 m)")],
                              current: Int(settings.layout.radius * 100), action: #selector(setDistance(_:))))
         menu.addItem(submenu("Screen Size", options: [(30, "Small (30°)"), (40, "Medium (40°)"), (50, "Large (50°)"), (60, "Huge (60°)")],
@@ -360,6 +438,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
         motionMenu.addItem(.separator())
         motionMenu.addItem(disabled("Car mode: keep the MacBook still relative to the car"))
+        motionMenu.addItem(disabled("(on a seat or console, not on your lap)"))
+        motionMenu.addItem(.separator())
+        let smooth = item("Steady Screens (smoothing)", #selector(toggleSmoothing))
+        smooth.state = settings.smoothingMinCutoff != nil ? .on : .off
+        motionMenu.addItem(smooth)
+        motionMenu.addItem(item(recorder.isRecording ? "Stop Recording Motion" : "Record Motion (for tuning)…", #selector(toggleRecording)))
         motion.submenu = motionMenu
         menu.addItem(motion)
         let curved = item("Curved Layout", #selector(toggleCurved))
