@@ -18,6 +18,8 @@ struct Settings: Codable, Equatable {
     var extraPrediction = 0.012
     /// Put the glasses into Follow mode / stabilizer off over the control channel on start.
     var configureGlassesOnStart = true
+    /// Start drawing in the glasses automatically when they are plugged in (off: use the menu).
+    var autoStartOnPlug = false
     /// World (desk), vehicle (cancel car turns with the MacBook IMU) or travel (slow re-center).
     var motionMode = MotionMode.world
     /// Travel mode: how quickly screens re-center toward where you face, seconds.

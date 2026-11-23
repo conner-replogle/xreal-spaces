@@ -65,9 +65,16 @@ final class CursorGuard {
 
     private func check() {
         guard let id = blockedDisplay, let loc = CGEvent(source: nil)?.location else { return }   // global CG coords
+        // Fail-safe: only ever block a display that is clearly separate. If it is the main display,
+        // mirrored, or inactive, blocking it would trap the pointer, so do nothing.
+        guard CGDisplayIsMain(id) == 0, CGDisplayIsInMirrorSet(id) == 0, CGDisplayIsActive(id) != 0 else {
+            lastGood = nil
+            return
+        }
         let bounds = CGDisplayBounds(id)
         if bounds.contains(loc) {
-            let target = lastGood ?? CGPoint(x: CGDisplayBounds(CGMainDisplayID()).midX, y: CGDisplayBounds(CGMainDisplayID()).midY)
+            // Only push back to a known-good spot that is outside the blocked display; never invent one.
+            guard let target = lastGood, !bounds.contains(target) else { return }
             CGWarpMouseCursorPosition(target)
             CGAssociateMouseAndMouseCursorPosition(1)
         } else {

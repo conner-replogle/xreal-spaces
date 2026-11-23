@@ -26,6 +26,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var stopHotKey: HotKey?
     private var statusMessage = ""
     private var unmirrorAttempts = 0
+    /// True while we intend to show the glasses view (virtual screens may exist during start-up).
+    private var glassesSession = false
+    private var startAttempts = 0
+    private var lastScreenChange = CACurrentMediaTime()
+    private var watchdog: Timer?
     private var imuState = "off"
     private var imuStarted = false
     private var renderStats = ""
@@ -91,7 +96,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
 
         if args.contains("--imu-probe") { startImuProbe(); return }
         if args.contains("--preview") { showPreview() }
-        if args.contains("--glasses") || GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil && !args.contains("--preview") {
+        if args.contains("--glasses") || settings.autoStartOnPlug && GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil && !args.contains("--preview") {
             startGlasses()
         }
         logEnvironment()
@@ -127,7 +132,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     /// Virtual screens exist only while something shows them, so windows are never stranded.
-    private var screensWanted: Bool { glassesWindow != nil || previewWindow?.isVisible == true }
+    private var screensWanted: Bool { glassesSession || glassesWindow != nil || previewWindow?.isVisible == true }
 
     private func destroyDisplays() {
         guard !displays.displayIDs.isEmpty || !captures.isEmpty else { return }
@@ -171,6 +176,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     @objc private func screensChanged() {
+        lastScreenChange = CACurrentMediaTime()
+        checkGlassesSafety()
         Log.info("app", "screen parameters changed")
         logDisplays()
         if glassesTarget() == nil {
@@ -179,7 +186,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             unmirrorAttempts = 0
             statusMessage = ""
         }
-        if glassesWindow == nil, GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil, !args.contains("--preview") {
+        if settings.autoStartOnPlug, glassesWindow == nil, !glassesSession, !userStopped,
+           GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil, !args.contains("--preview") {
             // Glasses plugged in.
             startGlasses()
         } else if let w = glassesWindow, let target = glassesTarget(), let screen = GlassesLink.screen(for: target) {
@@ -188,7 +196,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: target)
             w.setFrame(screen.frame, display: true)
             logGlassesGeometry()
-        } else if glassesWindow != nil, glassesTarget() == nil {
+        } else if glassesSession, glassesTarget() == nil {
             Log.info("app", "glasses display gone")
             stopGlasses()
         }
@@ -203,32 +211,48 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     /// Set by the emergency stop / menu so plugging events don't immediately restart rendering.
     private var userStopped = false
 
+    /// Begins a glasses session. The view is only drawn once the display setup is safe and stable.
     private func startGlasses() {
-        guard glassesWindow == nil, !userStopped else { return }
-        guard let id = glassesTarget() else {
-            statusMessage = "Glasses display not found"
-            return
-        }
-        // The glasses must be their own display. If macOS mirrors them, switch to extended for this
-        // session (never draw on a mirrored display: that would cover the MacBook screen too).
-        if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsMain(id) != 0 {
-            guard unmirrorAttempts < 3 else {
-                statusMessage = "Glasses are mirroring: set them to Extended in System Settings → Displays"
-                Log.info("app", statusMessage)
-                return
-            }
-            unmirrorAttempts += 1
-            makeGlassesExtended(id)
-            // screensChanged will call startGlasses again; also retry in case no notification arrives.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.startGlasses() }
-            return
-        }
-        guard isSafeToCover(id), let screen = GlassesLink.screen(for: id) else {
-            statusMessage = "Not drawing: the glasses display is not safely separate from your screen"
-            Log.info("app", "\(statusMessage) (display \(id))")
-            return
-        }
+        guard glassesWindow == nil, !glassesSession, !userStopped else { return }
+        glassesSession = true
+        startAttempts = 0
         unmirrorAttempts = 0
+        tryStartGlasses()
+    }
+
+    private func retryStart(after seconds: Double = 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.tryStartGlasses() }
+    }
+
+    /// Step-by-step start: un-mirror → create virtual screens → wait for a stable arrangement →
+    /// verify it is safe → draw. Gives up cleanly after ~15 s.
+    private func tryStartGlasses() {
+        guard glassesSession, glassesWindow == nil, !userStopped else { return }
+        startAttempts += 1
+        guard startAttempts <= 30 else {
+            abortGlasses("Could not set up the glasses as a separate display. Set them to Extended in System Settings → Displays, then choose Show Screens in Glasses.")
+            return
+        }
+        guard let id = glassesTarget() else {
+            abortGlasses("Glasses display not found")
+            return
+        }
+        if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsMain(id) != 0 {
+            if unmirrorAttempts < 2 {
+                unmirrorAttempts += 1
+                makeGlassesExtended(id)
+            }
+            retryStart()
+            return
+        }
+        if displays.displayIDs.count < settings.screenCount {
+            createDisplays()     // adding displays makes macOS re-apply arrangements; wait for it to settle
+            retryStart()
+            return
+        }
+        guard CACurrentMediaTime() - lastScreenChange >= 1.5 else { retryStart(); return }
+        guard isSafeToCover(id), let screen = GlassesLink.screen(for: id) else { retryStart(); return }
+
         statusMessage = ""
         // Note: the `screen:` initializer treats contentRect as screen-relative, so place it explicitly below.
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: screen.frame.size), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -238,18 +262,60 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         window.isOpaque = true
         window.hasShadow = false
         window.ignoresMouseEvents = true
-        guard let view = makeSpaceView(frame: NSRect(origin: .zero, size: screen.frame.size)) else { return }
+        guard let view = makeSpaceView(frame: NSRect(origin: .zero, size: screen.frame.size)) else {
+            abortGlasses("Metal setup failed")
+            return
+        }
         window.contentView = view
         window.setFrame(screen.frame, display: true)
         window.orderFrontRegardless()
         glassesWindow = window
-        Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame)")
+        Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame) after \(startAttempts) steps")
+        DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: id)
         cursorGuard.blockedDisplay = id
         cursorGuard.start()
-        createDisplays()
+        startWatchdog()
         restartCaptures()
         logGlassesGeometry()
         startImu()
+    }
+
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkGlassesSafety() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+    }
+
+    /// Pulls the view (and cursor guard) off the glasses the moment the setup becomes unsafe,
+    /// e.g. macOS switching back to mirroring. Then tries to start again.
+    private func checkGlassesSafety() {
+        guard let w = glassesWindow else { return }
+        let id = glassesTarget()
+        let onRightScreen = id.map { target in (w.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == target } ?? false
+        if let id, isSafeToCover(id), onRightScreen || w.screen == nil { return }
+        Log.info("app", "WATCHDOG: display setup became unsafe; removing glasses view")
+        removeGlassesView()
+        if glassesSession { retryStart(after: 1) }
+    }
+
+    /// Takes the 3D view and cursor guard down but keeps the session (and virtual screens).
+    private func removeGlassesView() {
+        watchdog?.invalidate()
+        watchdog = nil
+        cursorGuard.stop()
+        cursorGuard.blockedDisplay = nil
+        (glassesWindow?.contentView as? SpaceView)?.stop()
+        glassesWindow?.orderOut(nil)
+        glassesWindow = nil
+    }
+
+    private func abortGlasses(_ message: String) {
+        statusMessage = message
+        Log.info("app", "giving up: \(message)")
+        stopGlasses()
     }
 
     /// Never cover the built-in, the main display, or anything mirrored; require another usable screen.
@@ -275,7 +341,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             CGConfigureDisplayOrigin(config, builtin, 0, 0)
             CGConfigureDisplayOrigin(config, glasses, -Int32(CGDisplayPixelsWide(glasses)), 0)
         }
-        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        // Permanent, like choosing "Extended" in System Settings; otherwise macOS re-applies its saved
+        // mirror arrangement as soon as the set of displays changes.
+        let err = CGCompleteDisplayConfiguration(config, .permanently)
         Log.info("app", "switched glasses \(glasses) from mirroring to extended: \(err.rawValue)")
     }
 
@@ -292,11 +360,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     private func stopGlasses() {
-        cursorGuard.stop()
-        cursorGuard.blockedDisplay = nil
-        (glassesWindow?.contentView as? SpaceView)?.stop()
-        glassesWindow?.orderOut(nil)
-        glassesWindow = nil
+        glassesSession = false
+        removeGlassesView()
         if !screensWanted { destroyDisplays() }
     }
 
@@ -371,9 +436,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     @objc private func toggleGlasses() {
-        if glassesWindow == nil {
+        if glassesWindow == nil && !glassesSession {
             userStopped = false
-            unmirrorAttempts = 0
             startGlasses()
         } else {
             userStopped = true
@@ -486,7 +550,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
                                          car.calibrated ? "" : " · calibrating")))
         }
         menu.addItem(.separator())
-        menu.addItem(item(glassesWindow == nil ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
+        menu.addItem(item(glassesWindow == nil && !glassesSession ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
         let stop = item("Emergency stop: ⌃⌥X", #selector(toggleGlasses))
         stop.isEnabled = false
         menu.addItem(stop)
