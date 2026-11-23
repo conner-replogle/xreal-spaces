@@ -35,8 +35,12 @@ public final class HeadTracker: @unchecked Sendable {
     private var axisMap: AxisMap
     private var lastTimestampNs: UInt64?
     private var lastHostTime: Double = 0
-    private var reference = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+    private var referenceYaw = 0.0
     private var needsRecenter = true
+    // Vehicle compensation / slow follow.
+    private var vehicleYaw = 0.0
+    private var vehicleYawRate = 0.0
+    private var followTimeConstant: Double?
     private var current = HeadPose.identity
     private var stats = Stats()
     private var rateWindowStart: Double = 0
@@ -66,11 +70,20 @@ public final class HeadTracker: @unchecked Sendable {
             let accel = axisMap.accel * rawA
             let w = biasEstimator.process(gyro: gyro, accel: accel, dt: dt)
             filter.update(gyro: w, accel: accel, dt: dt)
+            // Remove the vehicle's heading (zero unless vehicle mode feeds it).
+            let vehicle = simd_quatd(angle: vehicleYaw, axis: Frame.up)
+            let compensated = simd_normalize(vehicle.inverse * filter.orientation)
+            let headYaw = Self.yaw(of: compensated)
             if needsRecenter && filter.isInitialized {
-                reference = Self.yawOnly(filter.orientation)
+                referenceYaw = headYaw
                 needsRecenter = false
+            } else if let tau = followTimeConstant, tau > 0 {
+                referenceYaw += Self.wrap(headYaw - referenceYaw) * min(1, dt / tau)
             }
-            current = HeadPose(orientation: simd_normalize(reference.inverse * filter.orientation), angularVelocity: w)
+            let reference = simd_quatd(angle: referenceYaw, axis: Frame.up)
+            // Angular velocity relative to the vehicle, in head frame (for prediction).
+            let vehicleRateBody = filter.orientation.inverse.act(Frame.up * vehicleYawRate)
+            current = HeadPose(orientation: simd_normalize(reference.inverse * compensated), angularVelocity: w - vehicleRateBody)
             lastHostTime = hostTime
 
             stats.samples += 1
@@ -86,6 +99,16 @@ public final class HeadTracker: @unchecked Sendable {
                 rateWindowCount = 0
             }
         }
+    }
+
+    /// Vehicle heading from the MacBook IMU (radians, positive = left) and its rate (rad/s).
+    public func setVehicleYaw(_ yaw: Double, rate: Double) {
+        lock.withLock { vehicleYaw = yaw; vehicleYawRate = rate }
+    }
+
+    /// Slowly re-center yaw toward the current heading with this time constant (seconds); nil = off.
+    public func setFollow(timeConstant: Double?) {
+        lock.withLock { followTimeConstant = timeConstant }
     }
 
     /// Re-anchor the screens in front of the current gaze direction (yaw only, keeps the horizon level).
@@ -113,8 +136,18 @@ public final class HeadTracker: @unchecked Sendable {
 
     /// Rotation about world-up that matches `q`'s heading.
     public static func yawOnly(_ q: simd_quatd) -> simd_quatd {
+        simd_quatd(angle: yaw(of: q), axis: Frame.up)
+    }
+
+    /// Heading of `q`, radians, positive = turned left.
+    public static func yaw(of q: simd_quatd) -> Double {
         let f = q.act(Frame.forward)
-        let yaw = atan2(-f.x, -f.z)
-        return simd_quatd(angle: yaw, axis: Frame.up)
+        return atan2(-f.x, -f.z)
+    }
+
+    static func wrap(_ a: Double) -> Double {
+        var x = a.truncatingRemainder(dividingBy: 2 * .pi)
+        if x > .pi { x -= 2 * .pi } else if x < -.pi { x += 2 * .pi }
+        return x
     }
 }

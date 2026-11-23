@@ -16,6 +16,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private let tracker = HeadTracker()
     private let imu = ImuStream()
     private let control = ControlChannel()
+    private let macMotion = MacMotionSensor()
     private var statusItem: NSStatusItem!
     private var previewWindow: NSWindow?
     private var glassesWindow: NSWindow?
@@ -53,10 +54,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
 
         imu.onSample = { [tracker] s, t in tracker.ingest(s, hostTime: t) }
+        macMotion.onUpdate = { [tracker] yaw, rate in tracker.setVehicleYaw(yaw, rate: rate) }
+        if let i = args.firstIndex(of: "--motion"), i + 1 < args.count, let m = MotionMode(rawValue: args[i + 1]) {
+            settings.motionMode = m
+            settings.save()
+        }
+        applyMotionMode()
         imu.onStateChange = { [weak self] st in DispatchQueue.main.async { self?.imuState = st } }
 
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screensDidWake),
+                                                          name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         if args.contains("--imu-probe") { startImuProbe(); return }
         if !args.contains("--no-displays") { createDisplays() }
@@ -68,6 +77,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        macMotion.stop()
         imu.stop()
         control.close()
         displays.destroyAll()
@@ -80,6 +90,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         let before = displays.displayIDs
         displays.ensure(count: settings.screenCount, spec: spec)
         if displays.displayIDs != before { restartCaptures() }
+        if displays.displayIDs.count < settings.screenCount {
+            // Creation fails while the display system is asleep; retry shortly (and on wake / screen changes).
+            Log.info("vdisplay", "only \(displays.displayIDs.count)/\(settings.screenCount) displays; retrying")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.createDisplays() }
+        }
     }
 
     private func restartCaptures() {
@@ -99,6 +114,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
                 do { try await c.start(fps: fps) } catch { Log.info("capture", "start failed for \(c.displayID): \(error.localizedDescription)") }
             }
         }
+    }
+
+    @objc private func screensDidWake() {
+        Log.info("app", "screens woke")
+        if !args.contains("--no-displays") { createDisplays() }
+        if settings.motionMode == .vehicle, !macMotion.isRunning { applyMotionMode() }
     }
 
     @objc private func screensChanged() {
@@ -253,6 +274,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         applyLayout()
     }
 
+    @objc private func setMotionMode(_ sender: NSMenuItem) {
+        settings.motionMode = MotionMode.allCases[sender.tag]
+        settings.save()
+        applyMotionMode()
+        tracker.recenter()
+    }
+
+    private func applyMotionMode() {
+        switch settings.motionMode {
+        case .world:
+            macMotion.stop()
+            tracker.setVehicleYaw(0, rate: 0)
+            tracker.setFollow(timeConstant: nil)
+        case .travel:
+            macMotion.stop()
+            tracker.setVehicleYaw(0, rate: 0)
+            tracker.setFollow(timeConstant: settings.travelFollowSeconds)
+        case .vehicle:
+            if macMotion.start() {
+                tracker.setFollow(timeConstant: settings.vehicleDriftSeconds)
+            } else {
+                // No MacBook IMU: fall back to travel mode behaviour.
+                tracker.setFollow(timeConstant: settings.travelFollowSeconds)
+            }
+        }
+        Log.info("motion", "mode \(settings.motionMode.rawValue)")
+    }
+
     @objc private func resetTracking() {
         tracker.resetFusion()
     }
@@ -278,6 +327,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         menu.addItem(disabled(usb.isEmpty ? "Glasses: not connected" : "Glasses: \(usb.map(\.name).joined(separator: ", "))"))
         menu.addItem(disabled(String(format: "Head tracking: %@%@", imuState, st.sampleRate > 0 ? String(format: " · %.0f Hz", st.sampleRate) : "")))
         if !renderStats.isEmpty { menu.addItem(disabled("Render: \(renderStats)")) }
+        if macMotion.isRunning {
+            let m = macMotion.snapshot
+            menu.addItem(disabled(String(format: "MacBook motion: %.0f Hz · heading %+.0f° · turning %+.1f°/s%@",
+                                         m.rate, m.yaw * 180 / .pi, m.yawRate * 180 / .pi, m.calibrated ? "" : " · calibrating (keep still)")))
+        }
         menu.addItem(.separator())
         menu.addItem(item(glassesWindow == nil ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
         let rc = item("Recenter", #selector(recenter))
@@ -291,6 +345,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
                              current: Int(settings.layout.radius * 100), action: #selector(setDistance(_:))))
         menu.addItem(submenu("Screen Size", options: [(30, "Small (30°)"), (40, "Medium (40°)"), (50, "Large (50°)"), (60, "Huge (60°)")],
                              current: Int(settings.layout.screenSpanDegrees), action: #selector(setSize(_:))))
+        let motion = NSMenuItem(title: "Motion Compensation", action: nil, keyEquivalent: "")
+        let motionMenu = NSMenu()
+        let labels: [MotionMode: String] = [
+            .world: "Off — anchored to the room (desk)",
+            .vehicle: "Car — cancel car turns using MacBook sensors",
+            .travel: "Travel — screens slowly re-center",
+        ]
+        for (i, mode) in MotionMode.allCases.enumerated() {
+            let it = item(labels[mode]!, #selector(setMotionMode(_:)))
+            it.tag = i
+            it.state = settings.motionMode == mode ? .on : .off
+            motionMenu.addItem(it)
+        }
+        motionMenu.addItem(.separator())
+        motionMenu.addItem(disabled("Car mode: keep the MacBook still relative to the car"))
+        motion.submenu = motionMenu
+        menu.addItem(motion)
         let curved = item("Curved Layout", #selector(toggleCurved))
         curved.state = settings.layout.curvature > 0 ? .on : .off
         menu.addItem(curved)

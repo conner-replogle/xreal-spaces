@@ -15,14 +15,26 @@ struct Settings: Codable, Equatable {
     var extraPrediction = 0.012
     /// Put the glasses into Follow mode / stabilizer off over the control channel on start.
     var configureGlassesOnStart = true
+    /// World (desk), vehicle (cancel car turns with the MacBook IMU) or travel (slow re-center).
+    var motionMode = MotionMode.world
+    /// Travel mode: how quickly screens re-center toward where you face, seconds.
+    var travelFollowSeconds = 8.0
+    /// Vehicle mode: very slow re-center that absorbs residual drift, seconds.
+    var vehicleDriftSeconds = 90.0
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
     private static let key = "settings.v1"
 
     static func load() -> Settings {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let s = try? JSONDecoder().decode(Settings.self, from: data) else { return Settings() }
+        guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }
+        // Tolerate missing keys from older versions by merging over defaults.
+        if let s = try? JSONDecoder().decode(Settings.self, from: data) { return s }
+        guard var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let defaults = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(Settings())) as? [String: Any] else { return Settings() }
+        dict.merge(defaults) { old, _ in old }
+        guard let merged = try? JSONSerialization.data(withJSONObject: dict),
+              let s = try? JSONDecoder().decode(Settings.self, from: merged) else { return Settings() }
         return s
     }
 

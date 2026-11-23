@@ -177,3 +177,86 @@ import simd
         }
     }
 }
+
+@Suite struct VehicleTests {
+    let g = 9.80665
+
+    @Test func macIMUMapping() {
+        // Flat on a desk: raw accel z ≈ -1 g (gravity vector) → specific force +y (up) in render frame.
+        let a = MacIMU.accel(raw: SIMD3(0, 0, -65536))
+        #expect(simd_distance(a, SIMD3(0, g, 0)) < 1e-9)
+        // Counter-clockwise turn (raw +z) = turning left = +y rotation in render frame.
+        let w = MacIMU.gyro(raw: SIMD3(0, 0, 65536 * 90))
+        #expect(abs(w.y - .pi / 2) < 1e-9)
+        // Front edge up (raw gyro -x) tilts the screen-side down: render rotation about +x is negative.
+        #expect(MacIMU.gyro(raw: SIMD3(-65536, 0, 0)).x < 0)
+    }
+
+    @Test func yawFromTiltedDevice() {
+        var v = VehicleYawEstimator()
+        // Device tilted 30° about x; vehicle turns left at 20°/s about world up for 3 s.
+        let tilt = simd_quatd(angle: 30 * .pi / 180, axis: SIMD3(1, 0, 0))
+        let upBody = tilt.inverse.act(SIMD3(0, 1, 0))
+        let rate = 20 * Double.pi / 180
+        for _ in 0..<3000 { v.update(gyro: upBody * 0, accel: upBody * g, dt: 0.001) }   // settle gravity
+        for _ in 0..<3000 { v.update(gyro: upBody * rate, accel: upBody * g, dt: 0.001) }
+        #expect(abs(v.yaw - 60 * .pi / 180) < 0.02)
+    }
+
+    @Test func vehicleTurnIsCancelled() {
+        let t = HeadTracker(axisMap: .identity)
+        var ts: UInt64 = 1_000_000
+        var carYaw = 0.0
+        let rate = 30 * Double.pi / 180
+        for i in 0..<3000 {
+            ts += 1_000_000
+            // Car (and head with it) turns left; head does not move relative to the car.
+            let turning = i > 100
+            if turning { carYaw += rate * 0.001 }
+            t.setVehicleYaw(carYaw, rate: turning ? rate : 0)
+            t.ingest(ImuSample(timestampNs: ts, gyro: SIMD3(0, turning ? Float(rate) : 0, 0), accel: SIMD3(0, Float(g), 0)), hostTime: Double(ts) * 1e-9)
+        }
+        let fwd = t.pose(at: 0).pose.orientation.act(Frame.forward)
+        #expect(simd_distance(fwd, Frame.forward) < 0.01)   // still looking at the screens
+    }
+
+    @Test func travelModeRecenters() {
+        let t = HeadTracker(axisMap: .identity)
+        t.setFollow(timeConstant: 2)
+        var ts: UInt64 = 1_000_000
+        func feed(_ gy: Float, _ n: Int) {
+            for _ in 0..<n { ts += 1_000_000; t.ingest(ImuSample(timestampNs: ts, gyro: SIMD3(0, gy, 0), accel: SIMD3(0, Float(g), 0)), hostTime: Double(ts) * 1e-9) }
+        }
+        feed(0, 10)
+        feed(Float.pi / 4, 1000)                       // turn 45° left and stay
+        let after = HeadTracker.yaw(of: t.pose(at: 0).pose.orientation)
+        feed(0, 15000)                                 // 15 s later the screens followed
+        let later = HeadTracker.yaw(of: t.pose(at: 0).pose.orientation)
+        #expect(after > 0.3)
+        #expect(abs(later) < 0.01)
+    }
+}
+
+/// `MAC_REPLAY=/path/mac_motion.txt swift test --filter MacReplay` (lines: "t a|g x y z").
+@Suite struct MacReplayTests {
+    @Test func replayMacCapture() throws {
+        guard let path = ProcessInfo.processInfo.environment["MAC_REPLAY"] else { return }
+        var v = VehicleYawEstimator()
+        var accel = SIMD3<Double>(0, 9.8, 0)
+        var lastT: Double?
+        var nextPrint = 0.0
+        var t0: Double?
+        for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+            let f = line.split(separator: " ")
+            guard f.count == 5, let t = Double(f[0]), let x = Int32(f[2]), let y = Int32(f[3]), let z = Int32(f[4]) else { continue }
+            if t0 == nil { t0 = t }
+            if f[1] == "a" { accel = MacIMU.accel(raw: SIMD3(x, y, z)); continue }
+            if let l = lastT { v.update(gyro: MacIMU.gyro(raw: SIMD3(x, y, z)), accel: accel, dt: t - l) }
+            lastT = t
+            if t - t0! >= nextPrint {
+                nextPrint += 1
+                print(String(format: "t=%4.1f vehicle yaw %+7.1f° rate %+6.1f°/s up %+.2f %+.2f %+.2f", t - t0!, v.yaw * 180 / .pi, v.yawRate * 180 / .pi, v.up.x, v.up.y, v.up.z))
+            }
+        }
+    }
+}
