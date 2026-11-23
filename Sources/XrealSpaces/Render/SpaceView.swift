@@ -32,6 +32,10 @@ final class SpaceView: NSView {
     var mouseLook = false
     private var simYaw = 0.0, simPitch = 0.0
 
+    private struct MeshKey: Equatable { var layout: ScreenLayout; var count: Int; var aspects: [Double] }
+    private var meshKey: MeshKey?
+    private var meshBuffers: [(MTLBuffer, Int)] = []
+
     private var frameCounter = 0
     private var statsStart = CACurrentMediaTime()
     private var cpuAccum = 0.0
@@ -123,16 +127,25 @@ final class SpaceView: NSView {
 
         var held: [CVMetalTexture] = []
         let count = source?.screenCount ?? 2
-        for i in 0..<count {
+        let key = MeshKey(layout: layout, count: count, aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 })
+        if key != meshKey {
+            meshKey = key
+            meshBuffers = (0..<count).compactMap { i in
+                let mesh = layout.mesh(index: i, count: count, aspect: key.aspects[i])
+                return mesh.withUnsafeBytes { raw in
+                    device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, mesh.count) }
+                }
+            }
+        }
+        for (i, (buffer, vertexCount)) in meshBuffers.enumerated() {
             let frame = source?.frame(for: i)
             if let f = frame { held.append(f.0) }
-            let mesh = layout.mesh(index: i, count: count, aspect: source?.aspect(for: i) ?? 9.0 / 16)
             var u = Uniforms(mvp: vp, tint: SIMD4(1, 1, 1, 1), edgeSoftness: 0.004, hasTexture: frame == nil ? 0 : 1)
-            mesh.withUnsafeBytes { enc.setVertexBytes($0.baseAddress!, length: $0.count, index: 0) }
+            enc.setVertexBuffer(buffer, offset: 0, index: 0)
             enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
             enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
             enc.setFragmentTexture(frame?.1 ?? dummyTexture, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: mesh.count)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: vertexCount)
         }
         enc.endEncoding()
         let sem = inflight
