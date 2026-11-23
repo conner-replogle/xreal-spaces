@@ -237,16 +237,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             abortGlasses("Glasses display not found")
             return
         }
-        if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsMain(id) != 0 {
-            if unmirrorAttempts < 2 {
-                unmirrorAttempts += 1
-                makeGlassesExtended(id)
-            }
+        // Create the extra screens first: macOS remembers an arrangement per set of displays, so adding
+        // them can re-apply a saved "mirror" layout. Un-mirroring afterwards saves "extended" for this set.
+        if displays.displayIDs.count < settings.screenCount {
+            createDisplays()
             retryStart()
             return
         }
-        if displays.displayIDs.count < settings.screenCount {
-            createDisplays()     // adding displays makes macOS re-apply arrangements; wait for it to settle
+        if CGDisplayIsInMirrorSet(id) != 0 || CGDisplayIsMain(id) != 0 {
+            if unmirrorAttempts < 3 {
+                unmirrorAttempts += 1
+                makeGlassesExtended(id)
+            }
             retryStart()
             return
         }
@@ -254,6 +256,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         guard isSafeToCover(id), let screen = GlassesLink.screen(for: id) else { retryStart(); return }
 
         statusMessage = ""
+        unmirrorAttempts = 0
         // Note: the `screen:` initializer treats contentRect as screen-relative, so place it explicitly below.
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: screen.frame.size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.level = .screenSaver

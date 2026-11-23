@@ -48,11 +48,25 @@ enum GlassesLink {
         var mirrored: Bool
     }
 
+    /// Displays currently drawable (a hardware-mirrored display is not listed).
     static func activeDisplays() -> [DisplayInfo] {
         var count: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &count)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetActiveDisplayList(count, &ids, &count)
+        return describe(ids)
+    }
+
+    /// Every connected display, including mirrored or sleeping ones.
+    static func onlineDisplays() -> [DisplayInfo] {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &ids, &count)
+        return describe(ids)
+    }
+
+    private static func describe(_ ids: [CGDirectDisplayID]) -> [DisplayInfo] {
         let names = Dictionary(NSScreen.screens.compactMap { s -> (CGDirectDisplayID, String)? in
             guard let n = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return (n.uint32Value, s.localizedName)
@@ -66,9 +80,15 @@ enum GlassesLink {
         }
     }
 
-    /// Best guess at the glasses' display: name mentions XREAL, else the only external non-virtual display.
+    /// EDID vendor/model of the XREAL 1S as reported to macOS (seen on real hardware).
+    static let knownEDIDs: Set<UInt64> = [UInt64(0x3647) << 32 | 0x4102]
+
+    /// The glasses' display, found among all connected displays so it is still found while mirrored.
     static func findGlassesDisplay(excluding virtualIDs: [CGDirectDisplayID]) -> DisplayInfo? {
-        let candidates = activeDisplays().filter { !$0.isBuiltin && !virtualIDs.contains($0.id) && $0.vendor != 0x5853 }
+        let candidates = onlineDisplays().filter { !$0.isBuiltin && !virtualIDs.contains($0.id) && $0.vendor != 0x5853 }
+        if let known = candidates.first(where: { knownEDIDs.contains(UInt64($0.vendor) << 32 | UInt64($0.model)) }) {
+            return known
+        }
         if let named = candidates.first(where: { $0.name.localizedCaseInsensitiveContains("xreal") || $0.name.localizedCaseInsensitiveContains("nreal") }) {
             return named
         }
