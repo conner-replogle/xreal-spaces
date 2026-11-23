@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import simd
 @testable import XrealSpacesCore
@@ -150,5 +151,29 @@ import simd
         #expect(ControlCodec.parseResponse(frames[0].body) == .string("1.9"))
         #expect(ControlCodec.parseResponse([0x22, 0x00]) == .status(0))
         #expect(ControlCodec.parseResponse([0x22, 0x03, 0x08, 0x91, 0x4E]) == .status(10001))
+    }
+}
+
+/// Replays a raw IMU capture: `IMU_REPLAY=/path/motion.bin swift test --filter Replay`.
+@Suite struct ReplayTests {
+    @Test func replayCapture() throws {
+        guard let path = ProcessInfo.processInfo.environment["IMU_REPLAY"] else { return }
+        let bytes = try [UInt8](Data(contentsOf: URL(fileURLWithPath: path)))
+        var parser = ImuFrameParser()
+        let samples = parser.feed(bytes)
+        let tracker = HeadTracker()
+        let t0 = samples[0].timestampNs
+        var nextPrint = 0.0
+        for s in samples {
+            let t = Double(s.timestampNs - t0) * 1e-9
+            tracker.ingest(s, hostTime: t)
+            if t >= nextPrint {
+                nextPrint += 0.5
+                let q = tracker.pose(at: t).pose.orientation
+                let f = q.act(Frame.forward), r = q.act(SIMD3(1, 0, 0))
+                let yaw = atan2(-f.x, -f.z) * 180 / .pi, pitch = asin(f.y) * 180 / .pi, roll = asin(r.y) * 180 / .pi
+                print(String(format: "t=%5.1f yaw %+6.1f pitch %+6.1f roll %+6.1f", t, yaw, pitch, roll))
+            }
+        }
     }
 }

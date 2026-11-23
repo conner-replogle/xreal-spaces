@@ -16,13 +16,11 @@ public struct AxisMap: Sendable, Equatable, Codable {
         self.accel = accel
     }
 
-    /// Raw sensor frame x right, y down, z forward → x right, y up, z back (180° about x).
-    /// On a real XREAL 1S the accelerometer reads raw y ≈ +9.5 when level, i.e. it reports the
-    /// gravity vector (pointing down) rather than specific force, so accel is additionally negated.
-    public static let xrealOne: AxisMap = {
-        let m = simd_double3x3(diagonal: SIMD3(1, -1, -1))
-        return AxisMap(gyro: m, accel: -1 * m)
-    }()
+    /// Measured on a worn XREAL 1S (motion fit, 2026-11-23): gyro and accel share raw axes
+    /// x right, y up, z back, i.e. already the render frame. The accelerometer reports the gravity
+    /// vector (worn level: raw y ≈ -9.6), so it is negated to get specific force (+y up at rest).
+    /// Turning left gives +y rotation; nodding down gives -x; tilting right gives -z.
+    public static let xrealOne = AxisMap(gyro: matrix_identity_double3x3, accel: -1 * matrix_identity_double3x3)
 
     public static let identity = AxisMap(gyro: matrix_identity_double3x3, accel: matrix_identity_double3x3)
 
