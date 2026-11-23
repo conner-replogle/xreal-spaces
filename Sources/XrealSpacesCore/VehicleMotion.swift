@@ -8,8 +8,28 @@ public enum MotionMode: String, Sendable, Codable, CaseIterable {
     /// Screens fixed relative to the vehicle: the head is tracked relative to the MacBook's IMU on all
     /// axes (turns, bumps, sway cancel). The MacBook must sit still relative to the car.
     case vehicle
-    /// Screens slowly re-center toward where you face (no MacBook sensors needed).
-    case travel
+}
+
+/// Glasses-anchored car compensation. The glasses' chip anchors the canvas in the world; when the car
+/// turns, the picture is slid inside that canvas by the car's heading change (smooth, no glasses command).
+/// When the slide nears the canvas margin the glasses are recentered (canvas jumps to the head direction)
+/// and the slide is re-based on the head's angle relative to the car, so content stays at car-forward.
+public struct CanvasPan: Sendable, Equatable {
+    /// Car heading (rad) when the glasses canvas was last anchored.
+    public var carAnchor = 0.0
+    /// Head yaw relative to car-forward (rad, + = left) when the glasses canvas was last anchored.
+    public var headAnchor = 0.0
+
+    public init() {}
+
+    /// How far (rad, + = left) the picture must be slid within the canvas to sit at car-forward.
+    public func offset(carHeading: Double) -> Double { (carHeading - carAnchor) - headAnchor }
+
+    /// Call when the glasses re-anchor their canvas at the current head direction.
+    public mutating func glassesRecentered(carHeading: Double, headYawRelativeToCar: Double) {
+        carAnchor = carHeading
+        headAnchor = headYawRelativeToCar
+    }
 }
 
 /// MacBook built-in IMU conventions, measured on an M2 Pro MacBook Pro (2026-11-23):

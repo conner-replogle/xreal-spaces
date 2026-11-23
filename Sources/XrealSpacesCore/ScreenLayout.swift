@@ -90,7 +90,18 @@ public enum Projection {
 public enum FlatLayout {
     /// Splits the canvas into equal slots and fits each screen (aspect = height / width) centred in its slot.
     /// `canvasAspect` = canvas width / height in pixels.
-    public static func sideBySide(aspects: [Double], canvasAspect: Double) -> [[ScreenVertex]] {
+    /// `inset` = fraction of the canvas width kept free on each side (room to slide the picture).
+    public static func sideBySide(aspects: [Double], canvasAspect: Double, inset: Double = 0) -> [[ScreenVertex]] {
+        let usable = max(0.05, 1 - 2 * inset)
+        let meshes = sideBySideFull(aspects: aspects, canvasAspect: canvasAspect * usable)
+        return meshes.map { $0.map { v in
+            var v = v
+            v.position.x *= Float(usable)
+            return v
+        } }
+    }
+
+    private static func sideBySideFull(aspects: [Double], canvasAspect: Double) -> [[ScreenVertex]] {
         let n = Double(max(aspects.count, 1))
         return aspects.enumerated().map { i, a in
             let slotW = canvasAspect / n          // slot width in units of canvas height

@@ -50,6 +50,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     nonisolated(unsafe) private var sourceDefaultAspect = 9.0 / 16
     /// Extra head-pose prediction (seconds) on top of the display link's target time; read per frame.
     nonisolated(unsafe) private var predictionOffset = 0.020
+    /// Glasses-anchored car mode: slide of the picture inside the anchored canvas (render thread reads).
+    nonisolated(unsafe) private var pan = CanvasPan()
+    nonisolated(unsafe) private var panActive = false
+    nonisolated(unsafe) private var panGain = 1.0
+    nonisolated(unsafe) private var panPxPerDegree = 41.5
+    nonisolated(unsafe) private var panMarginDegrees = 6.0
+
+    /// Pixels to slide the picture right (+) inside the canvas; clamped to the margin.
+    nonisolated func panPixels() -> Double {
+        let (active, p, gain, pxPerDeg, margin) = sourceLock.withLock { (panActive, pan, panGain, panPxPerDegree, panMarginDegrees) }
+        guard active else { return 0 }
+        let deg = p.offset(carHeading: tracker.vehicleHeading) * 180 / .pi * gain
+        // + offset = picture moves left (toward a left turn) → negative x.
+        return -max(-margin, min(margin, deg)) * pxPerDeg
+    }
 
     nonisolated var screenCount: Int {
         sourceLock.withLock { sourceCaptures.isEmpty ? sourcePlaceholderCount : sourceCaptures.count }
@@ -72,6 +87,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             sourcePlaceholderCount = placeholders
             sourceDefaultAspect = aspect
             predictionOffset = settings.extraPrediction
+            panActive = settings.outputMode == .glassesAnchored && settings.motionMode == .vehicle
+            panGain = settings.carCompensationStrength
+            panPxPerDegree = settings.canvasPixelsPerDegree
+            panMarginDegrees = settings.carSlideMarginDegrees
         }
     }
 
@@ -486,7 +505,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     // MARK: Glasses-anchored recentering (car / travel)
     private func startAutoRecenter() {
         autoRecenterTimer?.invalidate()
-        recenterBaseline = tracker.vehicleHeading
+        resetPan()
         let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.autoRecenterTick() }
         }
@@ -494,40 +513,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         autoRecenterTimer = t
     }
 
+    /// Car mode (glasses-anchored): the picture slides inside the canvas as the car turns. Once the slide
+    /// nears the margin, the glasses recenter on the head and the slide is re-based on the head's angle
+    /// relative to the car — so there is no overshoot and no snap during the turn itself.
     private func autoRecenterTick() {
-        guard settings.outputMode == .glassesAnchored, glassesWindow != nil else { return }
+        guard settings.outputMode == .glassesAnchored, settings.motionMode == .vehicle, glassesWindow != nil else { return }
         let now = CACurrentMediaTime()
-        guard now - lastGlassesRecenter > 1.5 else { return }
+        guard now - lastGlassesRecenter > 1.0 else { return }
         let (pose, _, age) = tracker.pose(at: now)
-        guard age < 0.25 else { return }                       // need fresh head tracking
-        let f = pose.orientation.act(Frame.forward)
-        let yaw = atan2(-f.x, -f.z) * 180 / .pi
-        let pitch = asin(max(-1, min(1, f.y))) * 180 / .pi
+        guard age < 0.25 else { return }
+        let headYaw = HeadTracker.yaw(of: pose.orientation)          // relative to car-forward (vehicle mode)
         let speed = simd_length(pose.angularVelocity) * 180 / .pi
-        switch settings.motionMode {
-        case .vehicle:
-            // Head pose here is relative to the car. Recenter only while facing car-forward and steady,
-            // so the canvas lands straight ahead.
-            let turned = (tracker.vehicleHeading - recenterBaseline) * 180 / .pi
-            guard abs(turned) >= settings.autoRecenterDegrees, abs(yaw) < 8, abs(pitch) < 15, speed < 15 else { return }
-            glassesRecenter(reason: String(format: "car turned %.1f°", turned), resetTracker: false)
-        case .travel:
-            guard abs(yaw) >= settings.travelRecenterDegrees, speed < 10 else { facingSince = nil; return }
-            if facingSince == nil { facingSince = now }
-            if now - facingSince! >= 4 {
-                facingSince = nil
-                glassesRecenter(reason: String(format: "facing %.0f° away for 4 s", yaw), resetTracker: true)
-            }
-        case .world:
-            return
-        }
+        let p = sourceLock.withLock { pan }
+        let slideDeg = p.offset(carHeading: tracker.vehicleHeading) * 180 / .pi * settings.carCompensationStrength
+        let margin = settings.carSlideMarginDegrees
+        // Re-anchor when the slide uses most of the margin and the head is close enough to car-forward
+        // that the new slide (= -head angle) stays within the margin.
+        guard abs(slideDeg) > 0.7 * margin, abs(headYaw * 180 / .pi) < 0.6 * margin, speed < 20 else { return }
+        glassesRecenter(reason: String(format: "slide %.1f°, head %.1f°", slideDeg, headYaw * 180 / .pi), headYaw: headYaw)
     }
 
-    private func glassesRecenter(reason: String, resetTracker: Bool) {
+    private func resetPan() {
+        sourceLock.withLock { pan.glassesRecentered(carHeading: tracker.vehicleHeading, headYawRelativeToCar: 0) }
+    }
+
+    /// Re-anchors the glasses' canvas at the current head direction and re-bases the slide to match.
+    private func glassesRecenter(reason: String, headYaw: Double) {
         lastGlassesRecenter = CACurrentMediaTime()
-        recenterBaseline = tracker.vehicleHeading
-        if resetTracker { tracker.recenter() }
-        control.recenterGlasses { Log.info("control", "recenter (\(reason)): \($0)") }
+        let car = tracker.vehicleHeading
+        control.recenterGlasses { [weak self] r in
+            Log.info("control", "recenter (\(reason)): \(r)")
+            // Apply the new slide when the glasses confirm (they re-anchor on receipt).
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.sourceLock.withLock { self.pan.glassesRecentered(carHeading: car, headYawRelativeToCar: headYaw) }
+            }
+        }
     }
 
     private func makeSpaceView(frame: NSRect) -> SpaceView? {
@@ -537,6 +558,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             v.layout = settings.layout
             v.diagonalFOV = settings.diagonalFOV
             v.flat = settings.outputMode == .glassesAnchored && previewWindow == nil
+            v.flatInsetProvider = { [weak self] canvasWidthPx in
+                guard let self else { return 0 }
+                let (active, margin, ppd) = self.sourceLock.withLock { (self.panActive, self.panMarginDegrees, self.panPxPerDegree) }
+                return active ? min(0.3, margin * ppd / canvasWidthPx) : 0
+            }
+            v.flatPanProvider = { [weak self] in self?.panPixels() ?? 0 }
             v.poseProvider = { [tracker, weak self] target in
                 let extra = self?.sourceLock.withLock { self?.predictionOffset ?? 0.02 } ?? 0.02
                 return tracker.pose(at: target + extra).predicted
@@ -581,9 +608,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
 
     // MARK: Actions
     @objc private func recenter() {
-        tracker.recenter()
+        tracker.recenter()      // defines car-forward = where you look now
         if settings.outputMode == .glassesAnchored, glassesWindow != nil {
-            glassesRecenter(reason: "manual", resetTracker: false)
+            glassesRecenter(reason: "manual", headYaw: 0)
         }
         Log.info("app", "recenter")
     }
@@ -642,11 +669,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         applyLayout()
     }
 
-    @objc private func setMotionMode(_ sender: NSMenuItem) {
-        settings.motionMode = MotionMode.allCases[sender.tag]
+    @objc private func toggleCarMode() {
+        settings.motionMode = settings.motionMode == .vehicle ? .world : .vehicle
         settings.save()
         applyMotionMode()
-        tracker.recenter()
+        recenter()
+        // Car mode changes the picture size (room to slide), so rebuild the layout.
+        if let v = glassesWindow?.contentView as? SpaceView { v.layout = settings.layout }
+    }
+
+    @objc private func setCarStrength(_ sender: NSMenuItem) {
+        settings.carCompensationStrength = Double(sender.tag) / 100
+        settings.save()
+        publishSourceSnapshot()
     }
 
     private func applyMotionMode() {
@@ -656,22 +691,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             tracker.setVehicleMode(false)
             tracker.setFollow(timeConstant: nil)
             tracker.setSmoothing(minCutoff: nil)
-        case .travel:
-            if !recorder.isRecording { macMotion.stop() }
-            tracker.setVehicleMode(false)
-            tracker.setFollow(timeConstant: settings.travelFollowSeconds)
-            tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
         case .vehicle:
             tracker.setVehicleMode(true)
             tracker.setCarRotationCutoff(hz: settings.carRotationCutoffHz)
             tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
-            if macMotion.start() {
-                tracker.setFollow(timeConstant: settings.vehicleDriftSeconds)
-            } else {
-                // No MacBook IMU: the tracker falls back to the world reference; add travel-style follow.
-                tracker.setFollow(timeConstant: settings.travelFollowSeconds)
-            }
+            if !macMotion.start() { Log.info("motion", "MacBook motion sensors unavailable") }
+            tracker.setFollow(timeConstant: settings.outputMode == .macTracked ? settings.vehicleDriftSeconds : nil)
         }
+        resetPan()
+        publishSourceSnapshot()
         Log.info("motion", "mode \(settings.motionMode.rawValue)")
     }
 
@@ -728,64 +756,56 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
         menu.addItem(.separator())
         menu.addItem(item(glassesWindow == nil && !glassesSession ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
-        let stop = item("Emergency stop: ⌃⌥X", #selector(toggleGlasses))
-        stop.isEnabled = false
-        menu.addItem(stop)
-        let rc = item("Recenter", #selector(recenter))
-        rc.keyEquivalent = "r"; rc.keyEquivalentModifierMask = [.control, .option]
+        let rc = item("Recenter  (⌃⌥R)", #selector(recenter))
         menu.addItem(rc)
-        menu.addItem(item("Preview Window", #selector(showPreview)))
-        menu.addItem(.separator())
-
-        let modeItem = NSMenuItem(title: "Display Mode", action: nil, keyEquivalent: "")
-        let modeMenu = NSMenu()
-        for (i, (m, label)) in [(OutputMode.glassesAnchored, "Glasses-anchored (steadiest)"), (.macTracked, "Mac-tracked 3D")].enumerated() {
-            let it = item(label, #selector(setOutputMode(_:)))
-            it.tag = i
-            it.state = settings.outputMode == m ? .on : .off
-            modeMenu.addItem(it)
+        let car = item("Car Mode", #selector(toggleCarMode))
+        car.state = settings.motionMode == .vehicle ? .on : .off
+        menu.addItem(car)
+        if settings.motionMode == .vehicle {
+            menu.addItem(disabled("   Keep the MacBook on a seat or console"))
         }
-        modeItem.submenu = modeMenu
-        menu.addItem(modeItem)
-        menu.addItem(submenu("Extra Screens", options: [(0, "None (MacBook screen only)"), (1, "1"), (2, "2")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
-        menu.addItem(submenu("Distance", options: [(100, "Near (1.0 m)"), (150, "Medium (1.5 m)"), (220, "Far (2.2 m)")],
-                             current: Int(settings.layout.radius * 100), action: #selector(setDistance(_:))))
-        menu.addItem(submenu("Screen Size", options: [(30, "Small (30°)"), (40, "Medium (40°)"), (50, "Large (50°)"), (60, "Huge (60°)")],
-                             current: Int(settings.layout.screenSpanDegrees), action: #selector(setSize(_:))))
-        let motion = NSMenuItem(title: "Motion Compensation", action: nil, keyEquivalent: "")
-        let motionMenu = NSMenu()
-        let labels: [MotionMode: String] = [
-            .world: "Off — anchored to the room (desk)",
-            .vehicle: "Car — cancel car turns using MacBook sensors",
-            .travel: "Travel — screens slowly re-center",
-        ]
-        for (i, mode) in MotionMode.allCases.enumerated() {
-            let it = item(labels[mode]!, #selector(setMotionMode(_:)))
-            it.tag = i
-            it.state = settings.motionMode == mode ? .on : .off
-            motionMenu.addItem(it)
-        }
-        motionMenu.addItem(.separator())
-        motionMenu.addItem(disabled("Car mode: keep the MacBook still relative to the car"))
-        motionMenu.addItem(disabled("(on a seat or console, not on your lap)"))
-        motionMenu.addItem(.separator())
-        let smooth = item("Steady Screens (smoothing)", #selector(toggleSmoothing))
-        smooth.state = settings.smoothingMinCutoff != nil ? .on : .off
-        motionMenu.addItem(smooth)
-        motionMenu.addItem(item(recorder.isRecording ? "Stop Recording Motion" : "Record Motion (for tuning)…", #selector(toggleRecording)))
-        motion.submenu = motionMenu
-        menu.addItem(motion)
-        menu.addItem(submenu("Latency Compensation", options: [(0, "0 ms"), (10, "10 ms"), (20, "20 ms (default)"), (30, "30 ms"), (40, "40 ms")],
-                             current: Int((settings.extraPrediction * 1000).rounded()), action: #selector(setLatency(_:))))
-        let curved = item("Curved Layout", #selector(toggleCurved))
-        curved.state = settings.layout.curvature > 0 ? .on : .off
-        menu.addItem(curved)
-        menu.addItem(.separator())
-        menu.addItem(item("Reset Head Tracking", #selector(resetTracking)))
+        menu.addItem(submenu("Extra Screens", options: [(0, "None"), (1, "1"), (2, "2")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
+        menu.addItem(disabled("Emergency stop: ⌃⌥X"))
         if !CGPreflightScreenCaptureAccess() {
             menu.addItem(item("Grant Screen Recording Permission…", #selector(openScreenRecordingSettings)))
         }
-        menu.addItem(item("Open Log", #selector(openLog)))
+        menu.addItem(.separator())
+
+        // Everything else lives under Advanced.
+        let adv = NSMenuItem(title: "Advanced", action: nil, keyEquivalent: "")
+        let am = NSMenu()
+        let modeLabels: [(OutputMode, String)] = [(.glassesAnchored, "Display: Glasses-anchored (recommended)"), (.macTracked, "Display: Mac-tracked 3D")]
+        for (i, (m, label)) in modeLabels.enumerated() {
+            let it = item(label, #selector(setOutputMode(_:)))
+            it.tag = i
+            it.state = settings.outputMode == m ? .on : .off
+            am.addItem(it)
+        }
+        am.addItem(.separator())
+        am.addItem(submenu("Car Turn Strength", options: [(80, "80%"), (90, "90%"), (100, "100% (default)"), (110, "110%"), (120, "120%")],
+                           current: Int((settings.carCompensationStrength * 100).rounded()), action: #selector(setCarStrength(_:))))
+        if settings.outputMode == .macTracked {
+            am.addItem(.separator())
+            am.addItem(submenu("Distance", options: [(100, "Near (1.0 m)"), (150, "Medium (1.5 m)"), (220, "Far (2.2 m)")],
+                               current: Int(settings.layout.radius * 100), action: #selector(setDistance(_:))))
+            am.addItem(submenu("Screen Size", options: [(30, "Small (30°)"), (40, "Medium (40°)"), (50, "Large (50°)"), (60, "Huge (60°)")],
+                               current: Int(settings.layout.screenSpanDegrees), action: #selector(setSize(_:))))
+            am.addItem(submenu("Latency Compensation", options: [(0, "0 ms"), (10, "10 ms"), (20, "20 ms"), (30, "30 ms"), (40, "40 ms")],
+                               current: Int((settings.extraPrediction * 1000).rounded()), action: #selector(setLatency(_:))))
+            let curved = item("Curved Layout", #selector(toggleCurved))
+            curved.state = settings.layout.curvature > 0 ? .on : .off
+            am.addItem(curved)
+            let smooth = item("Steady Screens (smoothing)", #selector(toggleSmoothing))
+            smooth.state = settings.smoothingMinCutoff != nil ? .on : .off
+            am.addItem(smooth)
+            am.addItem(item("Preview Window", #selector(showPreview)))
+        }
+        am.addItem(.separator())
+        am.addItem(item(recorder.isRecording ? "Stop Recording Motion" : "Record Motion (for tuning)", #selector(toggleRecording)))
+        am.addItem(item("Reset Head Tracking", #selector(resetTracking)))
+        am.addItem(item("Open Log", #selector(openLog)))
+        adv.submenu = am
+        menu.addItem(adv)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit XREAL Spaces", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)

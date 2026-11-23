@@ -310,21 +310,6 @@ import simd
         #expect((out.inverse * q).angle * 180 / .pi < 2)
     }
 
-    @Test func travelModeRecenters() {
-        let t = HeadTracker(axisMap: .identity)
-        t.setFollow(timeConstant: 2)
-        var ts: UInt64 = 1_000_000
-        func feed(_ gy: Float, _ n: Int) {
-            for _ in 0..<n { ts += 1_000_000; t.ingest(ImuSample(timestampNs: ts, gyro: SIMD3(0, gy, 0), accel: SIMD3(0, Float(g), 0)), hostTime: Double(ts) * 1e-9) }
-        }
-        feed(0, 10)
-        feed(Float.pi / 4, 1000)
-        let after = HeadTracker.yaw(of: t.pose(at: 0).pose.orientation)
-        feed(0, 15000)
-        let later = HeadTracker.yaw(of: t.pose(at: 0).pose.orientation)
-        #expect(after > 0.3)
-        #expect(abs(later) < 0.01)
-    }
 }
 
 /// `MOTION_REPLAY=~/Library/Logs/XrealSpaces/motion-*.txt swift test --filter JitterAnalysis`
@@ -443,5 +428,29 @@ import simd
         let left = m[0][0].position.x, right = m[0][2].position.x
         #expect(abs(m[0][0].position.y - 1) < 1e-5)
         #expect(right - left < 1 && abs((left + right) / 2 - -0.5) < 1e-5)
+    }
+}
+
+@Suite struct CanvasPanTests {
+    @Test func carTurnSlidesPicture() {
+        var p = CanvasPan()
+        p.glassesRecentered(carHeading: 0.1, headYawRelativeToCar: 0)
+        // Car turns 4° left: picture must slide 4° left inside the world-anchored canvas.
+        #expect(abs(p.offset(carHeading: 0.1 + 4 * .pi / 180) - 4 * .pi / 180) < 1e-12)
+    }
+
+    @Test func recenterWhileLookingIntoTheTurnDoesNotOvercompensate() {
+        var p = CanvasPan()
+        let deg = Double.pi / 180
+        // After 6° of car turn the passenger looks 5° left (into the turn) and the glasses recenter there.
+        p.glassesRecentered(carHeading: 6 * deg, headYawRelativeToCar: 5 * deg)
+        // Canvas centre is now 5° left of car-forward, so the picture must sit 5° right inside it.
+        #expect(abs(p.offset(carHeading: 6 * deg) - -5 * deg) < 1e-12)
+    }
+
+    @Test func insetLeavesRoomToSlide() {
+        let m = FlatLayout.sideBySide(aspects: [9.0 / 16, 9.0 / 16], canvasAspect: 3840.0 / 1080, inset: 0.1)
+        #expect(abs(m[0][0].position.x - -0.8) < 1e-5)
+        #expect(abs(m[1][2].position.x - 0.8) < 1e-5)
     }
 }

@@ -145,7 +145,10 @@ public final class HeadTracker: @unchecked Sendable {
             let tau = 1 / (2 * .pi * carCutoffHz)
             carGyroFiltered += (w - carGyroFiltered) * min(1, dt / (tau + dt))
             carGyro = carGyroFiltered
-            carHeading += simd_dot(carGyro, mount.up) * dt
+            // Ignore rates below 0.5°/s: at rest the gyro's residual drift would otherwise add up to
+            // phantom "turns". Real car turns are well above this.
+            let turnRate = simd_dot(carGyro, mount.up)
+            if abs(turnRate) > 0.5 * .pi / 180 { carHeading += turnRate * dt }
             carAccel = accel
             mount.update(carAccel: accel, carGyro: carGyro, dt: dt)
             carHostTime = hostTime

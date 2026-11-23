@@ -12,10 +12,11 @@ enum OutputMode: String, Codable, CaseIterable {
 
 struct Settings: Codable, Equatable {
     var outputMode = OutputMode.glassesAnchored
-    /// Glasses-anchored car mode: recenter once the car has turned this far (degrees).
-    var autoRecenterDegrees = 3.0
-    /// Glasses-anchored travel mode: recenter after facing a new direction this far (degrees) for 4 s.
-    var travelRecenterDegrees = 20.0
+    /// Glasses-anchored car mode: how far the picture may slide inside the canvas before the glasses
+    /// recenter (degrees), the slide scale (1 = exact) and the canvas' pixels per degree at its centre.
+    var carSlideMarginDegrees = 6.0
+    var carCompensationStrength = 1.0
+    var canvasPixelsPerDegree = 41.5
     /// Show the MacBook's own screen in the glasses (straight ahead).
     var mirrorMainDisplay = true
     /// Extra virtual screens, created only while the glasses are showing them.
@@ -33,10 +34,8 @@ struct Settings: Codable, Equatable {
     var configureGlassesOnStart = true
     /// Start drawing in the glasses automatically when they are plugged in (off: use the menu).
     var autoStartOnPlug = false
-    /// World (desk), vehicle (cancel car turns with the MacBook IMU) or travel (slow re-center).
+    /// World (desk) or vehicle (cancel car turns with the MacBook IMU).
     var motionMode = MotionMode.world
-    /// Travel mode: how quickly screens re-center toward where you face, seconds.
-    var travelFollowSeconds = 8.0
     /// Vehicle mode: very slow re-center that absorbs residual drift, seconds.
     var vehicleDriftSeconds = 90.0
     /// Optional jitter smoothing (One-Euro minimum cutoff, Hz; nil = off). Off by default: any lag in the
@@ -48,7 +47,7 @@ struct Settings: Codable, Equatable {
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
-    private static let key = "settings.v4"
+    private static let key = "settings.v5"
 
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }
