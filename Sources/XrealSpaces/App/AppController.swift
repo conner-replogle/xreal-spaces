@@ -36,14 +36,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var renderStats = ""
     private let args = CommandLine.arguments
 
-    // MARK: ScreenSource
-    nonisolated var screenCount: Int { MainActor.assumeIsolated { captures.isEmpty ? settings.screenCount + (settings.mirrorMainDisplay ? 1 : 0) : captures.count } }
+    // MARK: ScreenSource (called from the render thread; reads a lock-protected snapshot)
+    private let sourceLock = NSLock()
+    nonisolated(unsafe) private var sourceCaptures: [DisplayCapture] = []
+    nonisolated(unsafe) private var sourcePlaceholderCount = 2
+    nonisolated(unsafe) private var sourceDefaultAspect = 9.0 / 16
+    /// Extra head-pose prediction (seconds) on top of the display link's target time; read per frame.
+    nonisolated(unsafe) private var predictionOffset = 0.020
+
+    nonisolated var screenCount: Int {
+        sourceLock.withLock { sourceCaptures.isEmpty ? sourcePlaceholderCount : sourceCaptures.count }
+    }
     nonisolated func frame(for index: Int) -> (CVMetalTexture, MTLTexture)? {
-        MainActor.assumeIsolated { index < captures.count ? captures[index].currentFrame() : nil }
+        let c = sourceLock.withLock { index < sourceCaptures.count ? sourceCaptures[index] : nil }
+        return c?.currentFrame()
     }
     nonisolated func aspect(for index: Int) -> Double {
-        MainActor.assumeIsolated {
-            index < captures.count ? captures[index].contentAspect : Double(settings.pointsHigh) / Double(settings.pointsWide)
+        let c = sourceLock.withLock { index < sourceCaptures.count ? sourceCaptures[index] : nil }
+        return c?.contentAspect ?? sourceLock.withLock { sourceDefaultAspect }
+    }
+
+    private func publishSourceSnapshot() {
+        let caps = captures
+        let placeholders = settings.screenCount + (settings.mirrorMainDisplay ? 1 : 0)
+        let aspect = Double(settings.pointsHigh) / Double(settings.pointsWide)
+        sourceLock.withLock {
+            sourceCaptures = caps
+            sourcePlaceholderCount = placeholders
+            sourceDefaultAspect = aspect
+            predictionOffset = settings.extraPrediction
         }
     }
 
@@ -87,6 +108,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             settings.save()
         }
         applyMotionMode()
+        publishSourceSnapshot()
         imu.onStateChange = { [weak self] st in DispatchQueue.main.async { self?.imuState = st } }
 
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
@@ -153,6 +175,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         let old = captures
         let sources = (screensWanted ? [mirrorSourceID()].compactMap { $0 } : []) + displays.displayIDs
         captures = sources.map { DisplayCapture(displayID: $0, device: device) }
+        publishSourceSnapshot()
         let new = captures
         let fps = settings.refreshRate
         Task {
@@ -390,9 +413,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             v.source = self
             v.layout = settings.layout
             v.diagonalFOV = settings.diagonalFOV
-            let extra = settings.extraPrediction
-            v.poseProvider = { [tracker] target in
-                tracker.pose(at: target + extra).predicted
+            v.poseProvider = { [tracker, weak self] target in
+                let extra = self?.sourceLock.withLock { self?.predictionOffset ?? 0.02 } ?? 0.02
+                return tracker.pose(at: target + extra).predicted
             }
             v.onFrameStats = { [weak self] fps, cpu in
                 let s = String(format: "%.0f fps, %.2f ms CPU", fps, cpu)
@@ -452,6 +475,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     @objc private func setScreenCount(_ sender: NSMenuItem) {
         settings.screenCount = sender.tag
         settings.save()
+        publishSourceSnapshot()
         if screensWanted { createDisplays() }
     }
 
@@ -463,6 +487,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     @objc private func setSize(_ sender: NSMenuItem) {
         settings.layout.screenSpanDegrees = Double(sender.tag)
         applyLayout()
+    }
+
+    @objc private func setLatency(_ sender: NSMenuItem) {
+        settings.extraPrediction = Double(sender.tag) / 1000
+        settings.save()
+        publishSourceSnapshot()
+        Log.info("render", "latency compensation \(sender.tag) ms")
     }
 
     @objc private func toggleCurved() {
@@ -593,6 +624,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         motionMenu.addItem(item(recorder.isRecording ? "Stop Recording Motion" : "Record Motion (for tuning)…", #selector(toggleRecording)))
         motion.submenu = motionMenu
         menu.addItem(motion)
+        menu.addItem(submenu("Latency Compensation", options: [(0, "0 ms"), (10, "10 ms"), (20, "20 ms (default)"), (30, "30 ms"), (40, "40 ms")],
+                             current: Int((settings.extraPrediction * 1000).rounded()), action: #selector(setLatency(_:))))
         let curved = item("Curved Layout", #selector(toggleCurved))
         curved.state = settings.layout.curvature > 0 ? .on : .off
         menu.addItem(curved)

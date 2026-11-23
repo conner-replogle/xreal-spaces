@@ -15,7 +15,7 @@ struct Settings: Codable, Equatable {
     /// Diagonal field of view of the glasses, degrees (XREAL 1S ≈ 52°).
     var diagonalFOV = 52.0
     /// Extra prediction added on top of sample age, seconds (display scan-out latency).
-    var extraPrediction = 0.012
+    var extraPrediction = 0.020
     /// Put the glasses into Follow mode / stabilizer off over the control channel on start.
     var configureGlassesOnStart = true
     /// Start drawing in the glasses automatically when they are plugged in (off: use the menu).
@@ -35,7 +35,7 @@ struct Settings: Codable, Equatable {
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
-    private static let key = "settings.v3"
+    private static let key = "settings.v4"
 
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }

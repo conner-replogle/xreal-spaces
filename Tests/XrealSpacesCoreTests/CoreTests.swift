@@ -326,3 +326,54 @@ import simd
         #expect(abs(later) < 0.01)
     }
 }
+
+/// `MOTION_REPLAY=~/Library/Logs/XrealSpaces/motion-*.txt swift test --filter JitterAnalysis`
+@Suite struct JitterAnalysis {
+    @Test func analyzeRecording() throws {
+        guard let path = ProcessInfo.processInfo.environment["MOTION_REPLAY"] else { return }
+        var head: [(Double, SIMD3<Double>, SIMD3<Double>)] = []
+        for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+            let f = line.split(separator: " ").compactMap { Double($0) }
+            guard line.hasPrefix("h"), f.count == 7 else { continue }
+            head.append((f[0], SIMD3(f[1], f[2], f[3]), SIMD3(f[4], f[5], f[6])))
+        }
+        let map = AxisMap.xrealOne
+        // Gyro noise and motion content.
+        var speeds: [Double] = []
+        for h in head { speeds.append(simd_length(map.gyro * h.1)) }
+        let sorted = speeds.sorted()
+        print(String(format: "JIT samples %d over %.1f s; angular speed median %.2f°/s p90 %.1f°/s max %.0f°/s",
+                     head.count, head.last!.0 - head.first!.0, sorted[sorted.count / 2] * 57.3, sorted[sorted.count * 9 / 10] * 57.3, sorted.last! * 57.3))
+        // Compare filter output with pure gyro integration for different gravity gains.
+        for kp in [0.8, 0.3, 0.1, 0.03] {
+            var filt = OrientationFilter(kp: kp)
+            var gyroOnly = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+            var diffs: [Double] = []
+            var prevT = head[0].0
+            var started = false
+            for h in head {
+                let dt = min(max(h.0 - prevT, 0), 0.01); prevT = h.0
+                let w = map.gyro * h.1, a = map.accel * h.2
+                filt.update(gyro: w, accel: a, dt: dt)
+                if !started, filt.isInitialized { gyroOnly = filt.orientation; started = true; continue }
+                if started {
+                    let ang = simd_length(w) * dt
+                    if ang > 0 { gyroOnly = simd_normalize(gyroOnly * simd_quatd(angle: ang, axis: w / simd_length(w))) }
+                    diffs.append((filt.orientation * gyroOnly.inverse).angle * 180 / .pi)
+                }
+            }
+            // High-frequency part of the correction: deviation from a 0.5 s moving average of the difference.
+            var hf: [Double] = []
+            let win = 500
+            var sum = 0.0
+            for i in 0..<diffs.count {
+                sum += diffs[i]
+                if i >= win { sum -= diffs[i - win] }
+                if i >= win { hf.append(abs(diffs[i] - sum / Double(win))) }
+            }
+            let hs = hf.sorted()
+            print(String(format: "JIT kp=%.2f correction wobble (vs gyro-only, >2 Hz): median %.3f° p95 %.3f° max %.3f°; total correction %.2f°",
+                         kp, hs[hs.count / 2], hs[hs.count * 95 / 100], hs.last!, diffs.last!))
+        }
+    }
+}

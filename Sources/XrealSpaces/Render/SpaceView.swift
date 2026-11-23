@@ -4,28 +4,39 @@ import QuartzCore
 import simd
 import XrealSpacesCore
 
-/// Source of screen textures for the renderer.
+/// Source of screen textures for the renderer. Called from the render thread: must be thread-safe.
 protocol ScreenSource: AnyObject {
     var screenCount: Int { get }
     func frame(for index: Int) -> (CVMetalTexture, MTLTexture)?
     func aspect(for index: Int) -> Double
 }
 
-/// NSView backed by a CAMetalLayer that renders the virtual screens in 3D, driven by CADisplayLink.
-final class SpaceView: NSView {
+/// NSView backed by a CAMetalLayer that renders the virtual screens in 3D.
+/// Rendering runs on a dedicated high-priority thread driven by CAMetalDisplayLink, so menu tracking,
+/// timers and window updates on the main thread cannot delay frames.
+final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let dummyTexture: MTLTexture
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
-    private var displayLink: CADisplayLink?
+    private var metalLink: CAMetalDisplayLink?
+    private var renderThread: Thread?
+    private var renderRunning = false
     private let inflight = DispatchSemaphore(value: 2)
 
-    weak var source: ScreenSource?
-    var layout = ScreenLayout()
-    var diagonalFOV = 52.0
+    // Shared with the render thread.
+    private let configLock = NSLock()
+    private weak var _source: ScreenSource?
+    private var _layout = ScreenLayout()
+    private var _diagonalFOV = 52.0
+    private var _poseProvider: ((Double) -> simd_quatd)?
+    var source: ScreenSource? { get { configLock.withLock { _source } } set { configLock.withLock { _source = newValue } } }
+    var layout: ScreenLayout { get { configLock.withLock { _layout } } set { configLock.withLock { _layout = newValue } } }
+    var diagonalFOV: Double { get { configLock.withLock { _diagonalFOV } } set { configLock.withLock { _diagonalFOV = newValue } } }
     /// Returns the head orientation to render for a target present time (CACurrentMediaTime clock).
-    var poseProvider: ((Double) -> simd_quatd)?
+    var poseProvider: ((Double) -> simd_quatd)? { get { configLock.withLock { _poseProvider } } set { configLock.withLock { _poseProvider = newValue } } }
+    /// Called on the main thread.
     var onFrameStats: ((_ fps: Double, _ cpuMs: Double) -> Void)?
 
     // Mouse-drag simulated head pose for the preview window.
@@ -71,13 +82,30 @@ final class SpaceView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        displayLink?.invalidate()
-        displayLink = nil
+        stop()
         guard window != nil else { return }
-        let link = displayLink(target: self, selector: #selector(tick(_:)))
-        link.add(to: .main, forMode: .common)
-        displayLink = link
         updateDrawableSize()
+        startRenderThread()
+    }
+
+    private func startRenderThread() {
+        let link = CAMetalDisplayLink(metalLayer: metalLayer)
+        link.delegate = self
+        link.preferredFrameLatency = 1          // lowest latency: present on the next vsync
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        metalLink = link
+        renderRunning = true
+        let t = Thread { [weak self] in
+            link.add(to: .current, forMode: .default)
+            while self?.renderRunning == true {
+                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+            }
+            link.invalidate()
+        }
+        t.name = "xreal.render"
+        t.qualityOfService = .userInteractive
+        renderThread = t
+        t.start()
     }
 
     override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); updateDrawableSize() }
@@ -90,8 +118,10 @@ final class SpaceView: NSView {
     }
 
     func stop() {
-        displayLink?.invalidate()
-        displayLink = nil
+        renderRunning = false
+        metalLink?.isPaused = true
+        metalLink = nil
+        renderThread = nil
     }
 
     override var acceptsFirstResponder: Bool { true }
@@ -105,14 +135,17 @@ final class SpaceView: NSView {
         simd_quatd(angle: simYaw, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: simPitch, axis: SIMD3(1, 0, 0))
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        render(drawable: update.drawable, targetTime: update.targetPresentationTimestamp)
+    }
+
+    private func render(drawable: CAMetalDrawable, targetTime: CFTimeInterval) {
         let t0 = CACurrentMediaTime()
-        guard inflight.wait(timeout: .now()) == .success else { return }
-        guard let drawable = metalLayer.nextDrawable(), let cmd = queue.makeCommandBuffer() else {
-            inflight.signal(); return
-        }
-        let size = metalLayer.drawableSize
-        let orientation = mouseLook ? simulatedPose() : (poseProvider?(link.targetTimestamp) ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
+        guard inflight.wait(timeout: .now() + 0.004) == .success else { return }
+        guard let cmd = queue.makeCommandBuffer() else { inflight.signal(); return }
+        let (source, layout, diagonalFOV, poseProvider) = configLock.withLock { (_source, _layout, _diagonalFOV, _poseProvider) }
+        let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+        let orientation = mouseLook ? simulatedPose() : (poseProvider?(targetTime) ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
         let aspect = Double(size.width / max(size.height, 1))
         let proj = Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
         let vp = proj * Projection.view(orientation: orientation)
@@ -160,7 +193,8 @@ final class SpaceView: NSView {
         frameCounter += 1
         let now = CACurrentMediaTime()
         if now - statsStart >= 5 {
-            onFrameStats?(Double(frameCounter) / (now - statsStart), cpuAccum / Double(frameCounter) * 1000)
+            let fps = Double(frameCounter) / (now - statsStart), cpu = cpuAccum / Double(frameCounter) * 1000
+            DispatchQueue.main.async { [weak self] in self?.onFrameStats?(fps, cpu) }
             frameCounter = 0; cpuAccum = 0; statsStart = now
         }
     }

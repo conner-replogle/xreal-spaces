@@ -54,7 +54,13 @@ public struct OrientationFilter: Sendable {
     public private(set) var isInitialized = false
     private var integral = SIMD3<Double>.zero
 
-    public init(kp: Double = 0.8, ki: Double = 0.0) {
+    /// Above this angular speed (rad/s) the gravity correction is reduced: during head turns the
+    /// accelerometer also measures the head's own acceleration.
+    public var motionGateSpeed = 0.5
+
+    /// kp 0.1: replaying a real 1S recording, kp 0.8 wobbled the view by up to 0.55° (≈20 px);
+    /// kp 0.1 keeps it under ~0.08° (≈3 px) while still removing tilt drift.
+    public init(kp: Double = 0.1, ki: Double = 0.0) {
         self.kp = kp
         self.ki = ki
     }
@@ -81,7 +87,8 @@ public struct OrientationFilter: Sendable {
             let v = orientation.inverse.act(Frame.up)      // estimated "up" in body frame
             let e = simd_cross(a, v)
             if ki > 0 { integral += e * dt }
-            w += kp * e + ki * integral
+            let gain = simd_length(gyro) > motionGateSpeed ? kp * 0.2 : kp
+            w += gain * e + ki * integral
         }
         let angle = simd_length(w) * dt
         if angle > 0 {
