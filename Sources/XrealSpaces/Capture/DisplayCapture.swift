@@ -1,0 +1,108 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import Metal
+import ScreenCaptureKit
+
+/// Streams one display with ScreenCaptureKit into zero-copy Metal textures.
+final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+    let displayID: CGDirectDisplayID
+    private let device: MTLDevice
+    private var textureCache: CVMetalTextureCache?
+    private var stream: SCStream?
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var latest: CVMetalTexture?
+    private var latestSize = CGSize.zero
+    private(set) var frameCount = 0
+    private(set) var isRunning = false
+
+    init(displayID: CGDirectDisplayID, device: MTLDevice) {
+        self.displayID = displayID
+        self.device = device
+        self.queue = DispatchQueue(label: "capture.\(displayID)", qos: .userInteractive)
+        super.init()
+        CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
+    }
+
+    /// Latest frame. Callers must keep the returned `CVMetalTexture` alive until the GPU is done with it.
+    func currentFrame() -> (CVMetalTexture, MTLTexture)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let t = latest, let mtl = CVMetalTextureGetTexture(t) else { return nil }
+        return (t, mtl)
+    }
+
+    var contentAspect: Double {
+        lock.lock(); defer { lock.unlock() }
+        if latestSize.width > 0 { return latestSize.height / latestSize.width }
+        let b = CGDisplayBounds(displayID)
+        return b.width > 0 ? b.height / b.width : 9.0 / 16
+    }
+
+    func start(fps: Double = 60) async throws {
+        // A freshly created virtual display can take a moment to appear in SCShareableContent.
+        var scDisplay: SCDisplay?
+        for attempt in 0..<20 {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            scDisplay = content.displays.first { $0.displayID == displayID }
+            if scDisplay != nil { break }
+            if attempt == 0 { Log.info("capture", "waiting for display \(displayID) to appear in SCShareableContent") }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard let scDisplay else { throw NSError(domain: "DisplayCapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "display \(displayID) not found"]) }
+
+        let mode = CGDisplayCopyDisplayMode(displayID)
+        let pixelW = mode?.pixelWidth ?? scDisplay.width
+        let pixelH = mode?.pixelHeight ?? scDisplay.height
+
+        let cfg = SCStreamConfiguration()
+        cfg.width = pixelW
+        cfg.height = pixelH
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        cfg.queueDepth = 3
+        cfg.showsCursor = true
+        cfg.capturesAudio = false
+
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await s.startCapture()
+        stream = s
+        isRunning = true
+        Log.info("capture", "started display \(displayID) at \(pixelW)x\(pixelH)")
+    }
+
+    func stop() async {
+        guard let s = stream else { return }
+        stream = nil
+        isRunning = false
+        try? await s.stopCapture()
+        lock.withLock { latest = nil }
+        Log.info("capture", "stopped display \(displayID)")
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid else { return }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let raw = attachments.first?[.status] as? Int,
+              SCFrameStatus(rawValue: raw) == .complete,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let cache = textureCache else { return }
+        let w = CVPixelBufferGetWidth(pixelBuffer), h = CVPixelBufferGetHeight(pixelBuffer)
+        var tex: CVMetalTexture?
+        let r = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &tex)
+        guard r == kCVReturnSuccess, let tex else { return }
+        lock.lock()
+        latest = tex
+        latestSize = CGSize(width: w, height: h)
+        frameCount += 1
+        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        isRunning = false
+        Log.info("capture", "display \(displayID) stream stopped: \(error.localizedDescription)")
+    }
+}
