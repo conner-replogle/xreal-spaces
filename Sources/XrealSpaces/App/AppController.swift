@@ -127,7 +127,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         // Start from the last saved gyro calibration so tracking does not drift even if the glasses are
         // put on immediately; keep it up to date whenever they rest still.
         if let b = settings.savedGyroBias, b.count == 3 {
-            tracker.seedGyroBias(SIMD3(b[0], b[1], b[2]))
+            let k = settings.savedBiasPerDegree.flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
+            tracker.seedGyroBias(SIMD3(b[0], b[1], b[2]), perDegree: k)
             Log.info("tracking", String(format: "using saved gyro calibration %.3f %.3f %.3f °/s", b[0] * 57.3, b[1] * 57.3, b[2] * 57.3))
         }
         let saver = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
@@ -822,8 +823,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private func saveGyroCalibration() {
         guard let b = tracker.gyroBiasMeasuredThisSession else { return }
         let v = [b.x, b.y, b.z]
-        if let old = settings.savedGyroBias, old.count == 3, zip(old, v).allSatisfy({ abs($0 - $1) < 0.0002 }) { return }
+        let k = tracker.temperatureSlope
+        let kv = [k.x, k.y, k.z]
+        let slopeChanged = kv != (settings.savedBiasPerDegree ?? [0, 0, 0]) && simd_length(k) > 0
+        if let old = settings.savedGyroBias, old.count == 3, zip(old, v).allSatisfy({ abs($0 - $1) < 0.0002 }), !slopeChanged { return }
         settings.savedGyroBias = v
+        if simd_length(k) > 0 { settings.savedBiasPerDegree = kv }
         settings.save()
         Log.info("tracking", String(format: "saved gyro calibration %.3f %.3f %.3f °/s", b.x * 57.3, b.y * 57.3, b.z * 57.3))
         if statusMessage.hasPrefix("Calibrating") { statusMessage = "" }

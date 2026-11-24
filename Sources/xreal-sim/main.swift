@@ -34,6 +34,17 @@ if let tau = value("--accel-tau").flatMap(Double.init) { base.tuning.accelTau = 
 if flag("--ca") { base.tuning.predictAcceleration = true }
 if flag("--cv") { base.tuning.predictAcceleration = false }
 if let v = value("--car-lp").flatMap(Double.init) { base.tuning.carCutoffHz = v }
+// --adaptive gainStill,fullSpeedDegPerSec   (e.g. 0.4,20) · --no-adaptive
+if let v = value("--adaptive") {
+    let p = v.split(separator: ",").compactMap { Double($0) }
+    base.tuning.adaptivePrediction = true
+    if p.count > 0 { base.tuning.predictionGainStill = p[0] }
+    if p.count > 1 { base.tuning.predictionFullSpeed = p[1] * .pi / 180 }
+}
+if flag("--no-adaptive") { base.tuning.adaptivePrediction = false }
+if flag("--warmup") { base.glasses = .xreal1SWarmup }
+if flag("--eskf") { base.tuning.useESKF = true }
+if flag("--mahony") { base.tuning.useESKF = false }
 if let v = value("--rel-bias").flatMap(Double.init) { base.tuning.relativeBiasTau = v }
 if let v = value("--follow").flatMap(Double.init) { base.tuning.vehicleFollowSeconds = v }
 if let v = value("--bias-gate").flatMap(Double.init) { base.tuning.biasStillThreshold = v * .pi / 180 }

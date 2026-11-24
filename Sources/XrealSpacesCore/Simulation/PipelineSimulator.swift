@@ -14,10 +14,26 @@ public struct SensorModel: Sendable {
     /// Sensor → host arrival delay: mean and uniform jitter, seconds.
     public var transportDelay: Double
     public var transportJitter: Double
+    /// Gyro scale-factor error per axis (fraction, e.g. 0.01 = reads 1% high); random sign.
+    public var gyroScaleError: Double = 0
+    /// Temperature: start, rise (°C) and warm-up time constant (s) — the glasses heat up after plugging in.
+    public var temperatureStart = 30.0, temperatureRise = 0.0, warmupTime = 600.0
+    /// Gyro bias change per °C (rad/s per °C, random direction per axis).
+    public var biasPerDegree: Double = 0
 
     /// XREAL 1S over its USB-ethernet stream (measured: 1 kHz, ~0.2–0.5 ms arrival jitter).
     public static let xreal1S = SensorModel(rateHz: 1000, gyroNoiseDensity: 0.008 * .pi / 180, accelNoiseDensity: 0.0015,
                                             gyroBiasMax: 0.3 * .pi / 180, gyroQuantum: 0, transportDelay: 0.001, transportJitter: 0.0005)
+    /// The 1S with the effects a long session brings: warm-up from 30 to 42 °C (bias moves ~0.012 °/s per °C,
+    /// typical for consumer MEMS gyros) and 0.5% scale error. Assumptions — refine once measured.
+    public static let xreal1SWarmup: SensorModel = {
+        var m = xreal1S
+        m.gyroScaleError = 0.005
+        m.temperatureRise = 12
+        m.warmupTime = 240
+        m.biasPerDegree = 0.012 * .pi / 180
+        return m
+    }()
     /// MacBook SPU IMU (measured: ~400 Hz, gyro quantised to ~0.061 °/s).
     public static let macBook = SensorModel(rateHz: 400, gyroNoiseDensity: 0.015 * .pi / 180, accelNoiseDensity: 0.003,
                                             gyroBiasMax: 0.5 * .pi / 180, gyroQuantum: 4000.0 / 65536 * .pi / 180,
@@ -77,13 +93,19 @@ public struct SensorEvent: Sendable {
     public var time: Double
     public var gyro: SIMD3<Double>
     public var accel: SIMD3<Double>
-    public init(arrival: Double, isCar: Bool, time: Double, gyro: SIMD3<Double>, accel: SIMD3<Double>) {
-        self.arrival = arrival; self.isCar = isCar; self.time = time; self.gyro = gyro; self.accel = accel
+    public var temperature: Double
+    public init(arrival: Double, isCar: Bool, time: Double, gyro: SIMD3<Double>, accel: SIMD3<Double>, temperature: Double = 30) {
+        self.arrival = arrival; self.isCar = isCar; self.time = time; self.gyro = gyro; self.accel = accel; self.temperature = temperature
     }
 }
 
 public enum PipelineSimulator {
     public static let pixelsPerDegree = 1920.0 / 46.0
+    /// Debug: called every simulated second with (time, true glasses gyro bias incl. temperature, tracker bias).
+    nonisolated(unsafe) public static var debugBiasTrace: ((Double, SIMD3<Double>, SIMD3<Double>) -> Void)?
+    nonisolated(unsafe) static var lastGlassesBias = SIMD3<Double>.zero
+    /// Debug: called every 0.25 s of simulated time with (time, tracker).
+    nonisolated(unsafe) public static var debugTrackerTrace: ((Double, HeadTracker) -> Void)?
 
     public struct FrameRecord: Sendable {
         public var time: Double
@@ -113,16 +135,23 @@ public enum PipelineSimulator {
         func makeStream(_ model: SensorModel, kind: Int, rate: (TruthSample) -> SIMD3<Double>, force: (TruthSample) -> SIMD3<Double>) {
             let dt = 1 / model.rateHz
             let bias = SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()) * (model.gyroBiasMax / 2)
+            let scale = SIMD3(1 + model.gyroScaleError * (rng.uniform() < 0.5 ? -1 : 1),
+                              1 + model.gyroScaleError * (rng.uniform() < 0.5 ? -1 : 1),
+                              1 + model.gyroScaleError * (rng.uniform() < 0.5 ? -1 : 1))
+            let tempDir = simd_normalize(SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()))
             let gsd = model.gyroNoiseDensity * sqrt(model.rateHz / 2), asd = model.accelNoiseDensity * sqrt(model.rateHz / 2)
             var t = rng.uniform() * dt
             let end = truth.last!.time - 0.1
             while t < end {
                 let s = truthAt(t)
-                var g = rate(s) + bias + SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()) * gsd
+                let temp = model.temperatureStart + model.temperatureRise * (1 - exp(-t / model.warmupTime))
+                let tempBias = tempDir * (model.biasPerDegree * (temp - model.temperatureStart) * sqrt(3.0))
+                if kind == 0 { PipelineSimulator.lastGlassesBias = bias + tempBias }
+                var g = rate(s) * scale + bias + tempBias + SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()) * gsd
                 if model.gyroQuantum > 0 { g = (g / model.gyroQuantum).rounded(.toNearestOrEven) * model.gyroQuantum }
                 let a = force(s) + SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()) * asd
                 let arrival = t + model.transportDelay + model.transportJitter * rng.uniform()
-                events.append(SensorEvent(arrival: arrival, isCar: kind == 1, time: t, gyro: g, accel: a))
+                events.append(SensorEvent(arrival: arrival, isCar: kind == 1, time: t, gyro: g, accel: a, temperature: temp))
                 t += dt
             }
         }
@@ -144,11 +173,16 @@ public enum PipelineSimulator {
         let end = truth.last!.time - config.displayLatency - 0.2
         while vsync < end {
             let latch = vsync - config.latchLead
+            if let trace = debugTrackerTrace, Int(vsync * config.refreshHz) % Int(config.refreshHz / 4) == 0 { trace(vsync, tracker) }
+            if let trace = debugBiasTrace, Int(vsync * config.refreshHz) % Int(config.refreshHz * 10) == 0 {
+                trace(vsync, lastGlassesBias, tracker.currentStats.gyroBias)
+            }
             while ei < events.count, events[ei].arrival <= latch {
                 let e = events[ei]
                 if !e.isCar {
                     let rg = gyroToRaw * e.gyro, ra = accelToRaw * e.accel
-                    tracker.ingest(ImuSample(timestampNs: UInt64(e.time * 1e9), gyro: SIMD3<Float>(rg), accel: SIMD3<Float>(ra)), hostTime: e.arrival)
+                    tracker.ingest(ImuSample(timestampNs: UInt64(e.time * 1e9), gyro: SIMD3<Float>(rg), accel: SIMD3<Float>(ra),
+                                             temperatureC: Float(e.temperature)), hostTime: e.arrival)
                 } else {
                     tracker.ingestCar(gyro: e.gyro, accel: e.accel, hostTime: e.arrival)
                 }

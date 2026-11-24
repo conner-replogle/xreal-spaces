@@ -43,6 +43,15 @@ public struct TrackerTuning: Sendable, Equatable, CustomStringConvertible {
     public var predictAcceleration = true
     /// Longest prediction horizon, seconds.
     public var maxPrediction = 0.06
+    /// Use the error-state Kalman filter (orientation + gyro bias + temperature slope) instead of the
+    /// Mahony filter with a separate bias estimator.
+    public var useESKF = true
+    /// Adaptive prediction: when the head is nearly still, prediction mostly amplifies sensor noise and
+    /// tremor, so only `predictionGainStill` of the horizon is used, rising smoothly to the full horizon at
+    /// `predictionFullSpeed` (rad/s).
+    public var adaptivePrediction = false
+    public var predictionGainStill = 0.4
+    public var predictionFullSpeed = 20 * Double.pi / 180
     /// World-mode gyro bias learning: "still" gate (rad/s) and time constant (s).
     public var biasStillThreshold = 0.5 * .pi / 180
     public var biasTau = 30.0
@@ -55,8 +64,9 @@ public struct TrackerTuning: Sendable, Equatable, CustomStringConvertible {
     public init() {}
 
     public var description: String {
-        String(format: "kp=%.2f rateTau=%.0fms %@ bias(gate %.1f°/s, %.0fs) car(lp %.0fHz, relBias %.0fs, follow %.0fs)",
+        (useESKF ? "ESKF " : "") + String(format: "kp=%.2f rateTau=%.0fms %@%@ bias(gate %.1f°/s, %.0fs) car(lp %.0fHz, relBias %.0fs, follow %.0fs)",
                gravityGain, rateTau * 1000, predictAcceleration ? String(format: "CA(accelTau=%.0fms)", accelTau * 1000) : "CV",
+               adaptivePrediction ? String(format: " adaptive(%.2f→1 @ %.0f°/s)", predictionGainStill, predictionFullSpeed * 180 / .pi) : "",
                biasStillThreshold * 180 / .pi, biasTau, carCutoffHz, relativeBiasTau, vehicleFollowSeconds)
     }
 }
@@ -75,6 +85,7 @@ public final class HeadTracker: @unchecked Sendable {
 
     private let lock = NSLock()
     private var filter = OrientationFilter()
+    private var eskf = OrientationESKF()
     private var biasEstimator = GyroBiasEstimator()
     private var axisMap: AxisMap
     private var lastTimestampNs: UInt64?
@@ -145,12 +156,32 @@ public final class HeadTracker: @unchecked Sendable {
             let rawA = SIMD3<Double>(Double(s.accel.x), Double(s.accel.y), Double(s.accel.z))
             let gyro = axisMap.gyro * rawG
             let accel = axisMap.accel * rawA
-            let w = biasEstimator.process(gyro: gyro, accel: accel, dt: dt)
-            filter.update(gyro: w, accel: accel, dt: dt)
+            let w: SIMD3<Double>
+            let worldOrientation: simd_quatd
+            let initialized: Bool
+            if tuning.useESKF {
+                // In car mode only the bias is used (relative tracking does the rest); car acceleration
+                // would corrupt the gravity-based corrections.
+                let inCar = vehicleEnabled && hostTime - carHostTime < 0.25
+                eskf.gravityUpdatesEnabled = !inCar
+                // In a car, judge rest relative to the car: remove the car's rotation (MacBook IMU), expressed
+                // in the glasses' frame via the head-relative-to-car orientation.
+                let carInHead: SIMD3<Double>? = inCar && relative.isInitialized ? relative.q.inverse.act(carGyro) : (inCar ? carGyro : nil)
+                eskf.update(gyro: gyro, accel: accel, dt: dt, temperature: s.temperatureC != 0 ? Double(s.temperatureC) : nil,
+                            restReference: carInHead)
+                w = gyro - eskf.bias
+                worldOrientation = eskf.q
+                initialized = eskf.isInitialized
+            } else {
+                w = biasEstimator.process(gyro: gyro, accel: accel, dt: dt)
+                filter.update(gyro: w, accel: accel, dt: dt)
+                worldOrientation = filter.orientation
+                initialized = filter.isInitialized
+            }
 
             // Base orientation: head relative to the car (vehicle mode with fresh MacBook data) or to the world.
             let carFresh = vehicleEnabled && hostTime - carHostTime < 0.25
-            var base = filter.orientation
+            var base = worldOrientation
             var rate = w
             if carFresh {
                 relative.update(headGyro: w, headAccel: accel, carGyro: carGyro, carAccel: carAccel, dt: dt)
@@ -167,7 +198,7 @@ public final class HeadTracker: @unchecked Sendable {
             }
 
             let headYaw = Self.yaw(of: base)
-            if needsRecenter && filter.isInitialized {
+            if needsRecenter && initialized {
                 referenceYaw = headYaw
                 needsRecenter = false
                 smoother?.reset()
@@ -189,9 +220,9 @@ public final class HeadTracker: @unchecked Sendable {
             stats.samples += 1
             stats.lastAccel = accel
             stats.lastGyro = w
-            stats.gyroBias = biasEstimator.bias
-            stats.isStill = biasEstimator.isStill
-            stats.biasCalibrated = biasEstimator.hasEstimate
+            stats.gyroBias = tuning.useESKF ? eskf.bias : biasEstimator.bias
+            stats.isStill = tuning.useESKF ? eskf.isStill : biasEstimator.isStill
+            stats.biasCalibrated = tuning.useESKF ? eskf.biasMeasured : biasEstimator.hasEstimate
             rateWindowCount += 1
             if hostTime - rateWindowStart >= 1 {
                 if rateWindowStart > 0 { stats.sampleRate = Double(rateWindowCount) / (hostTime - rateWindowStart) }
@@ -265,6 +296,7 @@ public final class HeadTracker: @unchecked Sendable {
     public func resetFusion() {
         lock.withLock {
             filter.reset()
+            eskf = OrientationESKF()
             relative.reset()
             smoother?.reset()
             lastTimestampNs = nil
@@ -276,22 +308,44 @@ public final class HeadTracker: @unchecked Sendable {
     public func pose(at targetHostTime: Double) -> (pose: HeadPose, predicted: simd_quatd, age: Double) {
         lock.withLock {
             let age = max(0, targetHostTime - lastHostTime)
-            return (current, current.predicted(by: min(age, tuning.maxPrediction), useAcceleration: tuning.predictAcceleration), age)
+            var horizon = min(age, tuning.maxPrediction)
+            if tuning.adaptivePrediction {
+                horizon *= Self.predictionGain(speed: simd_length(current.angularVelocity), still: tuning.predictionGainStill, full: tuning.predictionFullSpeed)
+            }
+            return (current, current.predicted(by: horizon, useAcceleration: tuning.predictAcceleration), age)
         }
+    }
+
+    /// Smoothstep from `still` (at rest) to 1 (at `full` rad/s).
+    public static func predictionGain(speed: Double, still: Double, full: Double) -> Double {
+        let x = min(1, max(0, speed / max(full, 1e-6)))
+        return still + (1 - still) * x * x * (3 - 2 * x)
     }
 
     public var currentStats: Stats { lock.withLock { stats } }
 
+    /// Diagnostics of the Kalman filter's rest detector: (tremor ratio, jitter °/s, noise floor °/s, still s).
+    public var restDiagnostics: (ratio: Double, jitter: Double, floor: Double, still: Double) {
+        lock.withLock { (eskf.tremorRatio, eskf.jitterRMS * 180 / .pi, eskf.noiseFloor * 180 / .pi, eskf.stillFor) }
+    }
+
     /// Gyro bias (render frame, rad/s) learned while the glasses were still, for saving between sessions.
-    public var calibratedGyroBias: SIMD3<Double>? { lock.withLock { biasEstimator.hasEstimate ? biasEstimator.bias : nil } }
+    public var calibratedGyroBias: SIMD3<Double>? {
+        lock.withLock { tuning.useESKF ? (eskf.biasMeasured ? eskf.bias : nil) : (biasEstimator.hasEstimate ? biasEstimator.bias : nil) }
+    }
 
     /// Bias measured during a still period in this session (nil until the glasses have been still).
     public var gyroBiasMeasuredThisSession: SIMD3<Double>? {
-        lock.withLock { biasEstimator.measuredThisSession ? biasEstimator.bias : nil }
+        lock.withLock { tuning.useESKF ? (eskf.biasMeasured ? eskf.bias : nil) : (biasEstimator.measuredThisSession ? biasEstimator.bias : nil) }
     }
 
+    /// Learned gyro bias change per °C (render frame, rad/s/°C), for saving between sessions.
+    public var temperatureSlope: SIMD3<Double> { lock.withLock { eskf.biasPerDegree } }
+
     /// Starts from a previously saved bias so tracking is calibrated even if the glasses are worn at once.
-    public func seedGyroBias(_ b: SIMD3<Double>) { lock.withLock { biasEstimator.seed(b) } }
+    public func seedGyroBias(_ b: SIMD3<Double>, perDegree: SIMD3<Double>? = nil) {
+        lock.withLock { biasEstimator.seed(b); eskf.seedBias(b, perDegree: perDegree) }
+    }
 
     /// Rotation about world-up that matches `q`'s heading.
     public static func yawOnly(_ q: simd_quatd) -> simd_quatd {
