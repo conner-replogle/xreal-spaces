@@ -104,6 +104,8 @@ public final class HeadTracker: @unchecked Sendable {
     private var carGyroFiltered = SIMD3<Double>.zero
     /// Integrated vehicle heading about true vertical, radians (positive = turned left).
     private var carHeading = 0.0
+    /// Integrated laptop (≈ car) attitude from the MacBook gyro, arbitrary start — for rotation deltas.
+    private var carAttitude = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
     /// Low-pass cutoff for the vehicle rotation, Hz (removes taps/typing on the laptop).
     private var carCutoffHz = 0.0
     private var followTimeConstant: Double?
@@ -254,6 +256,8 @@ public final class HeadTracker: @unchecked Sendable {
             // phantom "turns". Real car turns are well above this.
             let turnRate = simd_dot(carGyro, mount.up)
             if abs(turnRate) > 0.5 * .pi / 180 { carHeading += turnRate * dt }
+            let ang = simd_length(carGyro) * dt
+            if ang > 0 { carAttitude = simd_normalize(carAttitude * simd_quatd(angle: ang, axis: carGyro / simd_length(carGyro))) }
             carAccel = accel
             mount.update(carAccel: accel, carGyro: carGyro, dt: dt)
             carHostTime = hostTime
@@ -312,6 +316,18 @@ public final class HeadTracker: @unchecked Sendable {
 
     /// Vehicle heading from the MacBook IMU (radians, positive = left), for glasses-anchored recentering.
     public var vehicleHeading: Double { lock.withLock { carHeading } }
+
+    /// Car attitude snapshot (MacBook gyro integration) for measuring the car's rotation between two moments.
+    public var vehicleAttitude: simd_quatd { lock.withLock { carAttitude } }
+
+    /// The car's rotation from `since` to now, expressed in the level car frame (laptop mounting removed).
+    public func vehicleRotation(since: simd_quatd) -> simd_quatd {
+        lock.withLock {
+            let dl = since.inverse * carAttitude                  // laptop-frame rotation
+            let L = mount.levelling
+            return simd_normalize(L * dl * L.inverse)
+        }
+    }
 
     public var carStats: (calibrated: Bool, mountUp: SIMD3<Double>, active: Bool) {
         lock.withLock { (carBias.hasEstimate, mount.up, usingVehicle) }

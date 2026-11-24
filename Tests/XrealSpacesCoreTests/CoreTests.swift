@@ -745,3 +745,32 @@ import simd
         #expect(abs(up.x) < 0.002, "roll residual \(asin(up.x) * 57.3)°")
     }
 }
+
+@Suite struct AnchoredCarDebug {
+    @Test func trace() {
+        guard ProcessInfo.processInfo.environment["ANCHOR_DEBUG"] != nil else { return }
+        let truth = MotionScenario(kind: .car, duration: 30).generate()
+        var c = AnchoredCarSimulator.Config()
+        c.controller.minInterval = 0.25; c.controller.steadyTime = 0.1; c.replyDelay = 0.06
+        AnchoredCarSimulator.debugTrace = { print("DBG " + $0) }
+        _ = AnchoredCarSimulator.run(truth: truth, config: c)
+        AnchoredCarSimulator.debugTrace = nil
+    }
+}
+
+@Suite struct AnchoredCarTests {
+    /// The 3D re-anchoring design keeps car-fixed content steady in a car, including while looking around,
+    /// and is far better than plain glasses anchoring.
+    @Test func reanchoringHoldsContentInACar() {
+        for kind in [MotionScenario.Kind.car, .carLooking] {
+            let truth = MotionScenario(kind: kind, duration: 60).generate()
+            var c = AnchoredCarSimulator.Config()
+            let r = AnchoredCarSimulator.runReanchoring(truth: truth, config: c, full3D: true)
+            c.compensate = false
+            let plain = AnchoredCarSimulator.run(truth: truth, config: c)
+            print("SIM anchored \(kind.rawValue): re-anchoring \(r)\n                plain glasses \(plain)")
+            #expect(r.metrics.jitterRMS < 8 && r.metrics.maxError < 300 && r.maxJump < 150)
+            #expect(r.metrics.maxError < plain.metrics.maxError / 10)
+        }
+    }
+}
