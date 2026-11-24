@@ -23,6 +23,8 @@ let package = Package(
                 .linkedFramework("IOKit"),
             ]
         ),
+        // Headless anchoring simulator: `swift run -c release xreal-sim --help`.
+        .executableTarget(name: "xreal-sim", dependencies: ["XrealSpacesCore"], path: "Sources/xreal-sim"),
         .testTarget(
             name: "XrealSpacesCoreTests",
             dependencies: ["XrealSpacesCore"],

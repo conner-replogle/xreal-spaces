@@ -25,6 +25,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var glassesWindow: NSWindow?
     private var hotKey: HotKey?
     private var stopHotKey: HotKey?
+    private var latencyDownKey: HotKey?
+    private var latencyUpKey: HotKey?
+    private var biasSaveTimer: Timer?
+    private var titleResetWork: DispatchWorkItem?
     private var statusMessage = ""
     private var unmirrorAttempts = 0
     /// True while we intend to show the glasses view (virtual screens may exist during start-up).
@@ -110,6 +114,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         hotKey = HotKey(keyCode: UInt32(kVK_ANSI_R), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.recenter() }
         }
+        // ⌃⌥← / ⌃⌥→ = latency compensation −/+ 2 ms (tune while wearing the glasses).
+        latencyDownKey = HotKey(keyCode: UInt32(kVK_LeftArrow), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+            MainActor.assumeIsolated { self?.nudgeLatency(-2) }
+        }
+        latencyUpKey = HotKey(keyCode: UInt32(kVK_RightArrow), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+            MainActor.assumeIsolated { self?.nudgeLatency(+2) }
+        }
+        // Start from the last saved gyro calibration so tracking does not drift even if the glasses are
+        // put on immediately; keep it up to date whenever they rest still.
+        if let b = settings.savedGyroBias, b.count == 3 {
+            tracker.seedGyroBias(SIMD3(b[0], b[1], b[2]))
+            Log.info("tracking", String(format: "using saved gyro calibration %.3f %.3f %.3f °/s", b[0] * 57.3, b[1] * 57.3, b[2] * 57.3))
+        }
+        let saver = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveGyroCalibration() }
+        }
+        RunLoop.main.add(saver, forMode: .common)
+        biasSaveTimer = saver
         // ⌃⌥X = emergency stop: take the 3D view off the glasses immediately.
         stopHotKey = HotKey(keyCode: UInt32(kVK_ANSI_X), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated {
@@ -379,6 +401,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         windowRescuer.start()
         startWatchdog()
         if settings.outputMode == .glassesAnchored { startAutoRecenter() }
+        if settings.outputMode == .macTracked, settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
+            statusMessage = "Calibrating: set the glasses down for 3 seconds once"
+        }
         restartCaptures()
         logGlassesGeometry()
         startImu()
@@ -684,6 +709,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         applyLayout()
     }
 
+    private func nudgeLatency(_ deltaMs: Int) {
+        let ms = max(0, min(60, Int((settings.extraPrediction * 1000).rounded()) + deltaMs))
+        settings.extraPrediction = Double(ms) / 1000
+        settings.save()
+        publishSourceSnapshot()
+        Log.info("render", "latency compensation \(ms) ms")
+        // Show the value in the menu bar (visible in the glasses on the MacBook screen) for 3 s.
+        statusItem.button?.title = " \(ms) ms"
+        titleResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.statusItem.button?.title = "" }
+        titleResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    private func saveGyroCalibration() {
+        guard let b = tracker.gyroBiasMeasuredThisSession else { return }
+        let v = [b.x, b.y, b.z]
+        if let old = settings.savedGyroBias, old.count == 3, zip(old, v).allSatisfy({ abs($0 - $1) < 0.0002 }) { return }
+        settings.savedGyroBias = v
+        settings.save()
+        Log.info("tracking", String(format: "saved gyro calibration %.3f %.3f %.3f °/s", b.x * 57.3, b.y * 57.3, b.z * 57.3))
+        if statusMessage.hasPrefix("Calibrating") { statusMessage = "" }
+    }
+
     @objc private func toggleCarMode() {
         settings.motionMode = settings.motionMode == .vehicle ? .world : .vehicle
         settings.save()
@@ -708,10 +757,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             tracker.setSmoothing(minCutoff: nil)
         case .vehicle:
             tracker.setVehicleMode(true)
-            tracker.setCarRotationCutoff(hz: settings.carRotationCutoffHz)
+            tracker.setCarRotationCutoff(hz: settings.carRotationCutoffHz)   // 0 = none (best in simulation)
             tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
             if !macMotion.start() { Log.info("motion", "MacBook motion sensors unavailable") }
-            tracker.setFollow(timeConstant: settings.outputMode == .macTracked ? settings.vehicleDriftSeconds : nil)
+            tracker.setFollow(timeConstant: settings.vehicleDriftSeconds > 0 ? settings.vehicleDriftSeconds : nil)
         }
         resetPan()
         publishSourceSnapshot()
@@ -785,6 +834,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             menu.addItem(disabled("   Keep the MacBook on a seat or console"))
         }
         menu.addItem(submenu("Extra Screens", options: [(0, "None"), (1, "1"), (2, "2")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
+        if settings.outputMode == .macTracked {
+            menu.addItem(disabled(String(format: "Latency: %.0f ms   (⌃⌥← / ⌃⌥→ to tune)", settings.extraPrediction * 1000)))
+        }
         menu.addItem(disabled("Emergency stop: ⌃⌥X"))
         if !CGPreflightScreenCaptureAccess() {
             menu.addItem(item("Grant Screen Recording Permission…", #selector(openScreenRecordingSettings)))

@@ -1,0 +1,63 @@
+import Foundation
+import XrealSpacesCore
+
+// xreal-sim — measures how steady the anchored screens are for simulated motion.
+//
+//   swift run -c release xreal-sim [--scenario stationary|desk|car|carLooking|all] [--duration 60]
+//        [--latency 20[,30]] [--pred 0,10,20,30] [--car] [--ideal] [--kp 0.1] [--ca] [--rate-tau 6]
+//        [--seed 1] [--csv out.csv]
+
+let args = Array(CommandLine.arguments.dropFirst())
+func value(_ name: String) -> String? {
+    guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+    return args[i + 1]
+}
+func list(_ name: String, _ def: [Double]) -> [Double] {
+    value(name).map { $0.split(separator: ",").compactMap { Double($0) } } ?? def
+}
+let flag = { (n: String) in args.contains(n) }
+
+let scenarios: [MotionScenario.Kind] = {
+    let s = value("--scenario") ?? "all"
+    return s == "all" ? MotionScenario.Kind.allCases : s.split(separator: ",").compactMap { MotionScenario.Kind(rawValue: String($0)) }
+}()
+let duration = Double(value("--duration") ?? "60") ?? 60
+let latencies = list("--latency", [20])
+let preds = list("--pred", [0, 10, 20, 30])
+let seed = UInt64(value("--seed") ?? "1") ?? 1
+
+var base = PipelineConfig()
+if let kp = value("--kp").flatMap(Double.init) { base.tuning.gravityGain = kp }
+if let tau = value("--rate-tau").flatMap(Double.init) { base.tuning.rateTau = tau / 1000 }
+if let tau = value("--accel-tau").flatMap(Double.init) { base.tuning.accelTau = tau / 1000 }
+base.tuning.predictAcceleration = flag("--ca")
+if let v = value("--car-lp").flatMap(Double.init) { base.tuning.carCutoffHz = v }
+if let v = value("--rel-bias").flatMap(Double.init) { base.tuning.relativeBiasTau = v }
+if let v = value("--follow").flatMap(Double.init) { base.tuning.vehicleFollowSeconds = v }
+if let v = value("--bias-gate").flatMap(Double.init) { base.tuning.biasStillThreshold = v * .pi / 180 }
+if let v = value("--bias-tau").flatMap(Double.init) { base.tuning.biasTau = v }
+if flag("--ideal") { base.glasses = .ideal; base.laptop = .ideal; base.laptop.rateHz = 400 }
+
+print("tuning: \(base.tuning)\(flag("--ideal") ? "  [ideal sensors]" : "")   (1S: ≈\(Int(PipelineSimulator.pixelsPerDegree)) px per degree)")
+for kind in scenarios {
+    let truth = MotionScenario(kind: kind, duration: duration, seed: seed, restTime: flag("--no-rest") ? 0 : 3).generate()
+    let carModes: [Bool] = (kind == .car || kind == .carLooking) ? (flag("--car") ? [true] : (flag("--no-car") ? [false] : [false, true])) : [false]
+    for vehicle in carModes {
+        print("\n== \(kind.rawValue)\(vehicle ? " (car mode)" : "") ==")
+        for lat in latencies {
+            for p in preds {
+                var c = base
+                c.displayLatency = lat / 1000
+                c.predictionOffset = p / 1000
+                c.vehicleMode = vehicle
+                let (m, frames) = PipelineSimulator.run(truth: truth, config: c)
+                print(String(format: "latency %2.0f ms, pred %2.0f ms: ", lat, p) + m.description)
+                if let path = value("--csv") {
+                    var csv = "time,errX_deg,errY_deg\n"
+                    for f in frames { csv += String(format: "%.4f,%.5f,%.5f\n", f.time, f.errorX, f.errorY) }
+                    try? csv.write(toFile: path, atomically: true, encoding: .utf8)
+                }
+            }
+        }
+    }
+}

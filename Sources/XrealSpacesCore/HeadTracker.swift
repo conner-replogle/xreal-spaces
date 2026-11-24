@@ -5,15 +5,59 @@ import simd
 public struct HeadPose: Sendable {
     /// Rotates head-frame vectors into the (recentered) world frame.
     public var orientation: simd_quatd
-    /// Angular velocity in body frame, rad/s (bias-corrected).
+    /// Angular velocity in body frame, rad/s (bias-corrected, smoothed for prediction).
     public var angularVelocity: SIMD3<Double>
+    /// Angular acceleration in body frame, rad/s² (smoothed); used by the constant-acceleration predictor.
+    public var angularAcceleration = SIMD3<Double>.zero
     public static let identity = HeadPose(orientation: simd_quatd(ix: 0, iy: 0, iz: 0, r: 1), angularVelocity: .zero)
 
-    /// Extrapolates the orientation `dt` seconds ahead assuming constant angular velocity.
-    public func predicted(by dt: Double) -> simd_quatd {
-        let speed = simd_length(angularVelocity)
-        guard dt > 0, speed > 1e-6 else { return orientation }
-        return simd_normalize(orientation * simd_quatd(angle: speed * dt, axis: angularVelocity / speed))
+    public init(orientation: simd_quatd, angularVelocity: SIMD3<Double>, angularAcceleration: SIMD3<Double> = .zero) {
+        self.orientation = orientation
+        self.angularVelocity = angularVelocity
+        self.angularAcceleration = angularAcceleration
+    }
+
+    /// Extrapolates the orientation `dt` seconds ahead (constant velocity, optionally + acceleration).
+    public func predicted(by dt: Double, useAcceleration: Bool = false) -> simd_quatd {
+        guard dt > 0 else { return orientation }
+        var rotation = angularVelocity * dt
+        if useAcceleration { rotation += angularAcceleration * (0.5 * dt * dt) }
+        let angle = simd_length(rotation)
+        guard angle > 1e-9 else { return orientation }
+        return simd_normalize(orientation * simd_quatd(angle: angle, axis: rotation / angle))
+    }
+}
+
+/// Tunable parameters of the head tracker. Defaults were chosen with `xreal-sim` (stationary, desk,
+/// car and car-looking scenarios, realistic 1S/MacBook sensor models, 20 ms display latency):
+/// constant-acceleration prediction with light smoothing gave the least jitter and swim, a strict bias
+/// gate stopped head sway being learned as gyro bias, and no low-pass on the laptop rotation was best in a car.
+public struct TrackerTuning: Sendable, Equatable, CustomStringConvertible {
+    /// Gravity (tilt) correction gain of the orientation filter.
+    public var gravityGain = 0.1
+    /// Smoothing time constant of the angular velocity used for prediction, seconds.
+    public var rateTau = 0.003
+    /// Smoothing time constant of the angular acceleration estimate, seconds.
+    public var accelTau = 0.010
+    /// Use the constant-acceleration predictor instead of constant velocity.
+    public var predictAcceleration = true
+    /// Longest prediction horizon, seconds.
+    public var maxPrediction = 0.06
+    /// World-mode gyro bias learning: "still" gate (rad/s) and time constant (s).
+    public var biasStillThreshold = 0.5 * .pi / 180
+    public var biasTau = 30.0
+    /// Car mode: low-pass on the laptop rotation (Hz; 0 = none), relative-bias learning time constant (s; 0 = off),
+    /// and slow yaw follow (s; 0 = off).
+    public var carCutoffHz = 0.0
+    public var relativeBiasTau = 10.0
+    public var vehicleFollowSeconds = 0.0
+
+    public init() {}
+
+    public var description: String {
+        String(format: "kp=%.2f rateTau=%.0fms %@ bias(gate %.1f°/s, %.0fs) car(lp %.0fHz, relBias %.0fs, follow %.0fs)",
+               gravityGain, rateTau * 1000, predictAcceleration ? String(format: "CA(accelTau=%.0fms)", accelTau * 1000) : "CV",
+               biasStillThreshold * 180 / .pi, biasTau, carCutoffHz, relativeBiasTau, vehicleFollowSeconds)
     }
 }
 
@@ -50,20 +94,38 @@ public final class HeadTracker: @unchecked Sendable {
     /// Integrated vehicle heading about true vertical, radians (positive = turned left).
     private var carHeading = 0.0
     /// Low-pass cutoff for the vehicle rotation, Hz (removes taps/typing on the laptop).
-    private var carCutoffHz = 6.0
+    private var carCutoffHz = 0.0
     private var followTimeConstant: Double?
     private var smoother: OrientationSmoother?
     private var usingVehicle = false
     /// Angular velocity averaged over a few ms, used only for prediction (single samples are noisy).
     private var predictionRate = SIMD3<Double>.zero
+    private var predictionAccel = SIMD3<Double>.zero
+    private var tuning = TrackerTuning()
     private var current = HeadPose.identity
     private var stats = Stats()
     private var rateWindowStart: Double = 0
     private var rateWindowCount = 0
 
-    public init(axisMap: AxisMap = .xrealOne) {
+    public init(axisMap: AxisMap = .xrealOne, tuning: TrackerTuning = TrackerTuning()) {
         self.axisMap = axisMap
+        self.tuning = tuning
+        self.filter = OrientationFilter(kp: tuning.gravityGain)
+        applyTuningLocked(tuning)
     }
+
+    public func setTuning(_ t: TrackerTuning) {
+        lock.withLock { tuning = t; filter.kp = t.gravityGain; applyTuningLocked(t) }
+    }
+
+    private func applyTuningLocked(_ t: TrackerTuning) {
+        biasEstimator.stillThreshold = t.biasStillThreshold
+        biasEstimator.timeConstant = t.biasTau
+        carCutoffHz = t.carCutoffHz
+        relative.relativeBiasTau = t.relativeBiasTau
+    }
+
+    public var currentTuning: TrackerTuning { lock.withLock { tuning } }
 
     public func setAxisMap(_ map: AxisMap) {
         lock.withLock { axisMap = map }
@@ -117,8 +179,11 @@ public final class HeadTracker: @unchecked Sendable {
             if smoother != nil {
                 oriented = smoother!.filter(oriented, speed: simd_length(rate), dt: dt)
             }
-            predictionRate += (rate - predictionRate) * min(1, dt / 0.006)
-            current = HeadPose(orientation: oriented, angularVelocity: predictionRate)
+            let previousRate = predictionRate
+            predictionRate += (rate - predictionRate) * min(1, dt / max(tuning.rateTau, 1e-4))
+            let rawAccel = (predictionRate - previousRate) / dt
+            predictionAccel += (rawAccel - predictionAccel) * min(1, dt / max(tuning.accelTau, 1e-4))
+            current = HeadPose(orientation: oriented, angularVelocity: predictionRate, angularAcceleration: predictionAccel)
             lastHostTime = hostTime
 
             stats.samples += 1
@@ -142,8 +207,12 @@ public final class HeadTracker: @unchecked Sendable {
             let dt = lastCarHostTime.map { min(max(hostTime - $0, 0), 0.1) } ?? 0.01
             lastCarHostTime = hostTime
             let w = carBias.process(gyro: gyro, accel: accel, dt: dt)
-            let tau = 1 / (2 * .pi * carCutoffHz)
-            carGyroFiltered += (w - carGyroFiltered) * min(1, dt / (tau + dt))
+            if carCutoffHz > 0 {
+                let tau = 1 / (2 * .pi * carCutoffHz)
+                carGyroFiltered += (w - carGyroFiltered) * min(1, dt / (tau + dt))
+            } else {
+                carGyroFiltered = w
+            }
             carGyro = carGyroFiltered
             // Ignore rates below 0.5°/s: at rest the gyro's residual drift would otherwise add up to
             // phantom "turns". Real car turns are well above this.
@@ -156,7 +225,7 @@ public final class HeadTracker: @unchecked Sendable {
     }
 
     public func setCarRotationCutoff(hz: Double) {
-        lock.withLock { carCutoffHz = max(0.2, hz) }
+        lock.withLock { carCutoffHz = hz <= 0 ? 0 : max(0.2, hz); tuning.carCutoffHz = carCutoffHz }
     }
 
     /// Vehicle mode: render the head relative to the MacBook (all axes) when its data is fresh.
@@ -164,6 +233,7 @@ public final class HeadTracker: @unchecked Sendable {
         lock.withLock {
             vehicleEnabled = on
             relative.reset()
+            relative.relativeBiasTau = tuning.relativeBiasTau
             mount = MountEstimator()
             lastCarHostTime = nil
             carHostTime = -1
@@ -203,14 +273,25 @@ public final class HeadTracker: @unchecked Sendable {
     }
 
     /// Pose predicted for `targetHostTime`; prediction horizon is capped at `maxPrediction`.
-    public func pose(at targetHostTime: Double, maxPrediction: Double = 0.05) -> (pose: HeadPose, predicted: simd_quatd, age: Double) {
+    public func pose(at targetHostTime: Double) -> (pose: HeadPose, predicted: simd_quatd, age: Double) {
         lock.withLock {
             let age = max(0, targetHostTime - lastHostTime)
-            return (current, current.predicted(by: min(age, maxPrediction)), age)
+            return (current, current.predicted(by: min(age, tuning.maxPrediction), useAcceleration: tuning.predictAcceleration), age)
         }
     }
 
     public var currentStats: Stats { lock.withLock { stats } }
+
+    /// Gyro bias (render frame, rad/s) learned while the glasses were still, for saving between sessions.
+    public var calibratedGyroBias: SIMD3<Double>? { lock.withLock { biasEstimator.hasEstimate ? biasEstimator.bias : nil } }
+
+    /// Bias measured during a still period in this session (nil until the glasses have been still).
+    public var gyroBiasMeasuredThisSession: SIMD3<Double>? {
+        lock.withLock { biasEstimator.measuredThisSession ? biasEstimator.bias : nil }
+    }
+
+    /// Starts from a previously saved bias so tracking is calibrated even if the glasses are worn at once.
+    public func seedGyroBias(_ b: SIMD3<Double>) { lock.withLock { biasEstimator.seed(b) } }
 
     /// Rotation about world-up that matches `q`'s heading.
     public static func yawOnly(_ q: simd_quatd) -> simd_quatd {

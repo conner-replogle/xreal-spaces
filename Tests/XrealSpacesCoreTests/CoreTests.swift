@@ -454,3 +454,42 @@ import simd
         #expect(abs(m[1][2].position.x - 0.8) < 1e-5)
     }
 }
+
+/// Regression tests for the anchoring quality measured by the simulator (defaults chosen with xreal-sim).
+/// Thresholds have headroom over the tuned results; a failure means a change made anchoring worse.
+@Suite struct SimulatorTests {
+    func run(_ kind: MotionScenario.Kind, car: Bool = false, ideal: Bool = false, duration: Double = 30) -> AnchorMetrics {
+        let truth = MotionScenario(kind: kind, duration: duration).generate()
+        var c = PipelineConfig()
+        c.vehicleMode = car
+        if ideal { c.glasses = .ideal; c.laptop = .ideal; c.laptop.rateHz = 400 }
+        let m = PipelineSimulator.run(truth: truth, config: c).metrics
+        print("SIM \(kind.rawValue)\(car ? " car-mode" : "")\(ideal ? " ideal" : ""): \(m)")
+        return m
+    }
+
+    @Test func idealSensorsDesk() {
+        let m = run(.desk, ideal: true)
+        #expect(m.jitterRMS < 2.0 && m.swimRMS < 1.5 && m.driftP2P < 15)
+    }
+
+    @Test func stationary() {
+        let m = run(.stationary)
+        #expect(m.jitterRMS < 1.5 && m.swimRMS < 1.0 && m.driftP2P < 25)
+    }
+
+    @Test func desk() {
+        let m = run(.desk)
+        #expect(m.jitterRMS < 2.0 && m.swimRMS < 2.5 && m.driftP2P < 25)
+    }
+
+    @Test func carMode() {
+        let m = run(.car, car: true)
+        #expect(m.jitterRMS < 4.5 && m.swimRMS < 3.0 && m.driftP2P < 40)
+    }
+
+    @Test func carModeBeatsWorldModeInACar() {
+        let car = run(.car, car: true), world = run(.car)
+        #expect(car.jitterRMS < world.jitterRMS / 2 && car.swimRMS < world.swimRMS / 2)
+    }
+}

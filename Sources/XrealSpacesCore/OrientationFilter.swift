@@ -115,6 +115,14 @@ public struct GyroBiasEstimator: Sendable {
     public init() {}
 
     public var isStill: Bool { stillFor >= settleTime }
+    /// Whether the current estimate came from a still period in this session (vs. a seeded value).
+    public private(set) var measuredThisSession = false
+
+    /// Starts from a known bias (e.g. saved from an earlier session).
+    public mutating func seed(_ b: SIMD3<Double>) {
+        bias = b
+        hasEstimate = true
+    }
 
     /// Feed a raw (render-frame) gyro sample and return the bias-corrected value.
     public mutating func process(gyro: SIMD3<Double>, accel: SIMD3<Double>, dt: Double) -> SIMD3<Double> {
@@ -137,10 +145,12 @@ public struct GyroBiasEstimator: Sendable {
                 if Double(calibCount) * dt >= 0.5 {
                     bias = calibSum / Double(calibCount)
                     hasEstimate = true
+                    measuredThisSession = true
                 }
             } else {
                 let alpha = min(1, dt / timeConstant)
                 bias += alpha * (gyro - bias)
+                measuredThisSession = true
             }
         }
         return gyro - bias

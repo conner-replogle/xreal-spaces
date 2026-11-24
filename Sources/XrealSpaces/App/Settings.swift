@@ -11,7 +11,9 @@ enum OutputMode: String, Codable, CaseIterable {
 }
 
 struct Settings: Codable, Equatable {
-    var outputMode = OutputMode.glassesAnchored
+    var outputMode = OutputMode.macTracked
+    /// Gyro bias of the glasses (render frame, rad/s) from the last still calibration; reused at start.
+    var savedGyroBias: [Double]? = nil
     /// Glasses-anchored car mode: how far the picture may slide inside the canvas before the glasses
     /// recenter (degrees), the slide scale (1 = exact) and the canvas' pixels per degree at its centre.
     var carSlideMarginDegrees = 6.0
@@ -37,17 +39,17 @@ struct Settings: Codable, Equatable {
     /// World (desk) or vehicle (cancel car turns with the MacBook IMU).
     var motionMode = MotionMode.world
     /// Vehicle mode: very slow re-center that absorbs residual drift, seconds.
-    var vehicleDriftSeconds = 90.0
+    var vehicleDriftSeconds = 0.0
     /// Optional jitter smoothing (One-Euro minimum cutoff, Hz; nil = off). Off by default: any lag in the
     /// head pose makes world-locked screens swim with small head movements.
     var smoothingMinCutoff: Double? = nil
     /// Car mode: low-pass on the MacBook's rotation, Hz. Car turns/bumps are slow; taps on the laptop
     /// (typing, trackpad) are sharp and get filtered out.
-    var carRotationCutoffHz = 6.0
+    var carRotationCutoffHz = 0.0
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
-    private static let key = "settings.v5"
+    private static let key = "settings.v6"
 
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }

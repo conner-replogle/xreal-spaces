@@ -20,6 +20,12 @@ public struct RelativeOrientationFilter: Sendable {
     public var accelerationGateDegrees = 3.0
     /// Low-pass time constant applied identically to both specific-force signals, seconds.
     public var forceTimeConstant = 0.05
+    /// Combined gyro bias (head minus car, head frame), learned while the head is steady relative to
+    /// the car. In a moving car neither IMU is ever still, so per-sensor bias calibration cannot run.
+    public private(set) var relativeBias = SIMD3<Double>.zero
+    /// Learning time constant, seconds (0 = off) and the steadiness gate, rad/s.
+    public var relativeBiasTau = 20.0
+    public var relativeBiasGate = 0.05
     private var fHead = SIMD3<Double>.zero
     private var fCar = SIMD3<Double>.zero
     /// Long-term average of the car's force direction (≈ up in the laptop frame).
@@ -33,6 +39,7 @@ public struct RelativeOrientationFilter: Sendable {
         fHead = .zero
         fCar = .zero
         upSlow = SIMD3(0, 1, 0)
+        relativeBias = .zero
     }
 
     /// - Parameters: head/car gyro rad/s and specific force m/s², each in its own body frame (render convention).
@@ -53,8 +60,17 @@ public struct RelativeOrientationFilter: Sendable {
         fCar += (carAccel - fCar) * alpha
         if simd_length(fCar) > 1 { upSlow = simd_normalize(upSlow + (simd_normalize(fCar) - upSlow) * min(1, dt / 5)) }
 
+        // Relative bias: the head-vs-car rotation rate averages to ~0 while you face the screens.
+        var wHead = headGyro - relativeBias
+        if relativeBiasTau > 0 {
+            let rel = wHead - q.inverse.act(carGyro)
+            if simd_length(rel) < relativeBiasGate {
+                relativeBias += rel * min(1, dt / relativeBiasTau)
+                wHead = headGyro - relativeBias
+            }
+        }
         // Gyro propagation.
-        q = Self.exp(-carGyro * dt) * q * Self.exp(headGyro * dt)
+        q = Self.exp(-carGyro * dt) * q * Self.exp(wHead * dt)
 
         // Shared-specific-force correction (skip when the head is accelerating on its own).
         let nh = simd_length(fHead), nc = simd_length(fCar)
@@ -71,7 +87,7 @@ public struct RelativeOrientationFilter: Sendable {
 
     /// Angular velocity of the head relative to the car, in head frame.
     public func relativeRate(headGyro: SIMD3<Double>, carGyro: SIMD3<Double>) -> SIMD3<Double> {
-        headGyro - q.inverse.act(carGyro)
+        headGyro - relativeBias - q.inverse.act(carGyro)
     }
 
     static func exp(_ rotationVector: SIMD3<Double>) -> simd_quatd {
