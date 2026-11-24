@@ -90,6 +90,10 @@ public enum PipelineSimulator {
         /// Screen-space error (degrees): horizontal (yaw) and vertical (pitch).
         public var errorX: Double
         public var errorY: Double
+        /// True head orientation (aligned to the tracker's frame) at photon time, and the orientation the
+        /// frame was rendered for — for visual playback (world-locked grid vs. anchored screens).
+        public var truth = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+        public var rendered = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
     }
 
     /// Runs the real `HeadTracker` against simulated sensors and measures where the screens appear
@@ -173,7 +177,7 @@ public enum PipelineSimulator {
             // Error as seen from the head: rotation from where the view should be to where it is.
             let e = (align * f.truth).inverse * f.r
             let v = (e.real < 0 ? -e.imag : e.imag) * 2 * 180 / .pi     // small-angle vector, degrees
-            frames.append(FrameRecord(time: f.t, errorX: v.y, errorY: v.x))
+            frames.append(FrameRecord(time: f.t, errorX: v.y, errorY: v.x, truth: align * f.truth, rendered: f.r))
         }
         return (metrics(frames, refreshHz: config.refreshHz, slowWindow: slowWindow), frames)
     }

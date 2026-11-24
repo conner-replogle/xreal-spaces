@@ -34,6 +34,23 @@ fragment float4 screen_fragment(VOut in [[stage_in]],
     float2 e = min(in.uv, 1 - in.uv);
     float border = 1 - smoothstep(0.0, u.edgeSoftness, min(e.x, e.y));
     c.rgb = mix(c.rgb, float3(0.35, 0.55, 0.9), border * 0.6);
-    return float4(c.rgb * u.tint.rgb, 1);
+    return float4(c.rgb * u.tint.rgb * u.tint.a, 1);
+}
+
+// Flat-coloured overlays: handles, pointer, room grid.
+struct CVertex { float4 position; float4 color; };
+struct COut { float4 position [[position]]; float4 color; };
+
+vertex COut solid_vertex(const device CVertex *verts [[buffer(0)]],
+                         constant float4x4 &mvp [[buffer(1)]],
+                         uint vid [[vertex_id]]) {
+    COut o;
+    o.position = mvp * verts[vid].position;
+    o.color = verts[vid].color;
+    return o;
+}
+
+fragment float4 solid_fragment(COut in [[stage_in]]) {
+    return in.color;
 }
 """

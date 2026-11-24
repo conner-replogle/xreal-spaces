@@ -578,3 +578,23 @@ import simd
         }
     }
 }
+
+@Suite struct OverlayTests {
+    @Test func surfacePointProjectsBack() {
+        for c in [0.0, 0.5, 1.0] {
+            let s = ScreenPlacement(source: .mainDisplay, yaw: 25, pitch: -8, distance: 1.4, widthDegrees: 38, curvature: c)
+            for (dx, dy) in [(0.0, 0.0), (10.0, 5.0), (-19.0, -10.0)] {
+                let p = s.project(s.surfacePoint(dx: dx, dy: dy), aspect: 9.0 / 16)!
+                #expect(abs(p.dx - dx) < 0.6 && abs(p.dy - dy) < 0.6, "c=\(c) (\(dx),\(dy)) → (\(p.dx),\(p.dy))")
+            }
+        }
+    }
+
+    @Test func handlesAndCursorProduceTriangles() {
+        let s = SpaceLayoutPreset.single.screens[0]
+        let h = OverlayGeometry.handles(for: s, aspect: 9.0 / 16, hover: .resizeHandle(screen: s.id, horizontal: 1, vertical: 1), dragging: true)
+        #expect(h.count % 3 == 0 && h.count > 30)
+        #expect(OverlayGeometry.cursor(yaw: 10, pitch: 0, distance: 1.4).count % 3 == 0)
+        #expect(OverlayGeometry.roomGrid().count % 2 == 0)
+    }
+}

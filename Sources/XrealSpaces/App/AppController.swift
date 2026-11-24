@@ -8,7 +8,7 @@ import XrealSpacesCore
 
 /// Owns the virtual displays, capture streams, head tracking and output windows, plus the menu bar UI.
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, ScreenSource {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, TextureSource {
     private var settings = Settings.load()
     private let displays = VirtualDisplayManager()
     private var captures: [DisplayCapture] = []
@@ -20,8 +20,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private let cursorGuard = CursorGuard()
     private let recorder = MotionRecorder()
     private let windowRescuer = WindowRescuer()
+    private lazy var space = SpaceController(layout: settings.space)
+    private var headUpdateTimer: Timer?
+    private var preview: PreviewController?
     private var statusItem: NSStatusItem!
-    private var previewWindow: NSWindow?
     private var glassesWindow: NSWindow?
     private var hotKey: HotKey?
     private var stopHotKey: HotKey?
@@ -48,11 +50,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     private var renderStats = ""
     private let args = CommandLine.arguments
 
-    // MARK: ScreenSource (called from the render thread; reads a lock-protected snapshot)
+    // MARK: TextureSource (called from the render thread; reads a lock-protected snapshot)
     private let sourceLock = NSLock()
     nonisolated(unsafe) private var sourceCaptures: [DisplayCapture] = []
-    nonisolated(unsafe) private var sourcePlaceholderCount = 2
-    nonisolated(unsafe) private var sourceDefaultAspect = 9.0 / 16
     /// Extra head-pose prediction (seconds) on top of the display link's target time; read per frame.
     nonisolated(unsafe) private var predictionOffset = 0.020
     /// Glasses-anchored car mode: slide of the picture inside the anchored canvas (render thread reads).
@@ -71,26 +71,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         return -max(-margin, min(margin, deg)) * pxPerDeg
     }
 
-    nonisolated var screenCount: Int {
-        sourceLock.withLock { sourceCaptures.isEmpty ? sourcePlaceholderCount : sourceCaptures.count }
-    }
+    nonisolated var screenCount: Int { sourceLock.withLock { sourceCaptures.count } }
     nonisolated func frame(for index: Int) -> (CVMetalTexture, MTLTexture, Int)? {
         let c = sourceLock.withLock { index < sourceCaptures.count ? sourceCaptures[index] : nil }
         return c?.currentFrame()
     }
     nonisolated func aspect(for index: Int) -> Double {
         let c = sourceLock.withLock { index < sourceCaptures.count ? sourceCaptures[index] : nil }
-        return c?.contentAspect ?? sourceLock.withLock { sourceDefaultAspect }
+        return c?.contentAspect ?? 9.0 / 16
     }
 
     private func publishSourceSnapshot() {
         let caps = captures
-        let placeholders = settings.screenCount + (settings.mirrorMainDisplay ? 1 : 0)
-        let aspect = Double(settings.pointsHigh) / Double(settings.pointsWide)
         sourceLock.withLock {
             sourceCaptures = caps
-            sourcePlaceholderCount = placeholders
-            sourceDefaultAspect = aspect
             predictionOffset = settings.extraPrediction
             panActive = settings.outputMode == .glassesAnchored && settings.motionMode == .vehicle
             panGain = settings.carCompensationStrength
@@ -143,6 +137,28 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
             }
         }
 
+        space.seeThroughEnabled = settings.seeThrough
+        space.lookToFocusEnabled = settings.lookToFocus
+        space.aspectProvider = { [weak self] s in
+            guard let self else { return 9.0 / 16 }
+            let idx = self.space.textureIndex(for: s.source)
+            if idx < self.captures.count { return self.captures[idx].contentAspect }
+            if s.source == .mainDisplay, let id = self.mirrorSourceID() {
+                let b = CGDisplayBounds(id); return b.width > 0 ? b.height / b.width : 10.0 / 16
+            }
+            return s.resolution?.aspect ?? 9.0 / 16
+        }
+        space.onLayoutChanged = { [weak self] layout, structural in
+            guard let self else { return }
+            self.settings.space = layout
+            self.settings.save()
+            if structural, self.screensWanted {
+                Log.info("space", "layout \(layout.name): \(layout.screens.count) screens (\(layout.virtualCount) virtual)")
+                self.createDisplays()
+                self.restartCaptures()
+            }
+        }
+        space.onLookFocus = { [weak self] s in self?.focusScreen(s) }
         imu.onSample = { [tracker, recorder] s, t in
             tracker.ingest(s, hostTime: t)
             recorder.record("h", t, SIMD3(Double(s.gyro.x), Double(s.gyro.y), Double(s.gyro.z)),
@@ -185,14 +201,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
 
     // MARK: Displays + capture
     private func createDisplays() {
-        let spec = VirtualDisplayManager.Spec(pointsWide: settings.pointsWide, pointsHigh: settings.pointsHigh,
-                                              hiDPI: settings.hiDPI, refreshRate: settings.refreshRate)
+        let layout = space.layout
+        let specs = (0..<layout.virtualCount).map { i -> VirtualDisplayManager.Spec in
+            let r = layout.resolution(ofVirtual: i)
+            return VirtualDisplayManager.Spec(pointsWide: r.width, pointsHigh: r.height, hiDPI: r.hiDPI, refreshRate: settings.refreshRate)
+        }
         let before = displays.displayIDs
-        displays.ensure(count: settings.screenCount, spec: spec)
+        displays.ensure(specs: specs)
         if displays.displayIDs != before { restartCaptures() }
-        if displays.displayIDs.count < settings.screenCount {
+        if displays.displayIDs.count < specs.count {
             // Creation fails while the display system is asleep; retry while the screens are wanted.
-            Log.info("vdisplay", "only \(displays.displayIDs.count)/\(settings.screenCount) displays; retrying")
+            Log.info("vdisplay", "only \(displays.displayIDs.count)/\(specs.count) displays; retrying")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                 guard let self, self.screensWanted else { return }
                 self.createDisplays()
@@ -204,7 +223,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     /// Virtual screens exist only while something shows them, so windows are never stranded.
-    private var screensWanted: Bool { glassesSession || glassesWindow != nil || previewWindow?.isVisible == true }
+    private var screensWanted: Bool { glassesSession || glassesWindow != nil || preview != nil }
 
     private func destroyDisplays() {
         guard !displays.displayIDs.isEmpty || !captures.isEmpty else { return }
@@ -215,7 +234,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
 
     /// The real screen to show straight ahead: the built-in display, else the main display.
     private func mirrorSourceID() -> CGDirectDisplayID? {
-        guard settings.mirrorMainDisplay else { return nil }
+        guard space.hasMainDisplay else { return nil }
         let glasses = glassesTarget()
         let all = GlassesLink.activeDisplays().filter { $0.id != glasses && !displays.isOurs($0.id) && $0.vendor != VirtualDisplayManager.vendorID }
         return (all.first(where: \.isBuiltin) ?? all.first(where: { $0.id == CGMainDisplayID() }) ?? all.first)?.id
@@ -353,7 +372,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         glassesModeApplied = settings.outputMode
         // Create the extra screens first: macOS remembers an arrangement per set of displays, so adding
         // them can re-apply a saved "mirror" layout. Un-mirroring afterwards saves "extended" for this set.
-        if displays.displayIDs.count < settings.screenCount {
+        if displays.displayIDs.count < space.layout.virtualCount {
             createDisplays()
             retryStart()
             return
@@ -400,7 +419,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
         windowRescuer.start()
         startWatchdog()
-        if settings.outputMode == .glassesAnchored { startAutoRecenter() }
+        if settings.outputMode == .glassesAnchored { startAutoRecenter() } else { startHeadUpdates() }
         if settings.outputMode == .macTracked, settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
             statusMessage = "Calibrating: set the glasses down for 3 seconds once"
         }
@@ -595,9 +614,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         do {
             let v = try SpaceView(frame: frame, device: device)
             v.source = self
-            v.layout = settings.layout
             v.diagonalFOV = settings.diagonalFOV
-            v.flat = settings.outputMode == .glassesAnchored && previewWindow == nil
+            v.sceneProvider = { [space] _ in space.scene() }
+            v.flat = settings.outputMode == .glassesAnchored
             v.flatInsetProvider = { [weak self] canvasWidthPx in
                 guard let self else { return 0 }
                 let (active, margin, ppd) = self.sourceLock.withLock { (self.panActive, self.panMarginDegrees, self.panPxPerDegree) }
@@ -621,29 +640,66 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
     }
 
-    // MARK: Preview window (stage b)
+    // MARK: Preview window ("virtual glasses": test layouts, handles and tracking without the glasses)
     @objc private func showPreview() {
-        if let w = previewWindow { w.makeKeyAndOrderFront(nil); NSApp.activate(); return }
-        let rect = NSRect(x: 0, y: 0, width: 1280, height: 720)
-        let w = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = "XREAL Spaces Preview — drag to look around (uses glasses IMU when connected)"
-        w.isReleasedWhenClosed = false
-        guard let v = makeSpaceView(frame: rect) else { return }
-        v.mouseLook = !imuStarted
-        w.contentView = v
-        w.center()
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        previewWindow = w
-        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+        if let p = preview { p.show(); return }
+        let p = PreviewController(space: space, device: device, source: self, tracker: tracker, settings: { [weak self] in self?.settings })
+        p.onClose = { [weak self] in
+            guard let self else { return }
+            self.preview = nil
+            if !self.screensWanted { self.destroyDisplays() }
+        }
+        preview = p
+        p.show()
+        startHeadUpdates()
+        let before = displays.displayIDs
+        createDisplays()
+        if displays.displayIDs == before { restartCaptures() }   // createDisplays restarts them when displays change
+    }
+
+    /// Feeds the head pose to the space (see-through, look-to-focus) ~60 times a second.
+    private func startHeadUpdates() {
+        guard headUpdateTimer == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.previewWindow = nil
-                if !self.screensWanted { self.destroyDisplays() }
+                if let p = self.preview, p.isUsingSimulatedHead {
+                    self.space.update(head: p.headPose)
+                } else if self.glassesWindow != nil, self.settings.outputMode == .macTracked {
+                    self.space.update(head: self.tracker.pose(at: CACurrentMediaTime()).pose.orientation)
+                }
             }
         }
-        createDisplays()
-        restartCaptures()
+        RunLoop.main.add(t, forMode: .common)
+        headUpdateTimer = t
+    }
+
+    /// Look-to-focus: move the pointer to the screen you are looking at and give its window focus.
+    private func focusScreen(_ s: ScreenPlacement) {
+        guard let id = displayID(for: s.source) else { return }
+        let b = CGDisplayBounds(id)
+        let mouse = CGEvent(source: nil)?.location ?? .zero
+        if b.contains(mouse) { return }                       // already there
+        lastPointer[displayKey(for: s.source)] = lastPointer[displayKey(for: s.source)] ?? CGPoint(x: b.midX, y: b.midY)
+        // Remember where the pointer was on the screen we leave, and return to the last spot on the new one.
+        for src in space.layout.screens.map(\.source) {
+            if let d = displayID(for: src), CGDisplayBounds(d).contains(mouse) { lastPointer[displayKey(for: src)] = mouse }
+        }
+        let target = lastPointer[displayKey(for: s.source)]!
+        CGWarpMouseCursorPosition(target)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        WindowFocus.focusWindow(at: target)
+        Log.info("space", "look-to-focus → \(s.source)")
+    }
+    private var lastPointer: [String: CGPoint] = [:]
+    private func displayKey(for source: ScreenSource) -> String { "\(source)" }
+
+    /// The real display showing a screen source.
+    private func displayID(for source: ScreenSource) -> CGDirectDisplayID? {
+        switch source {
+        case .mainDisplay: return mirrorSourceID()
+        case .virtual(let i): return i < displays.displayIDs.count ? displays.displayIDs[i] : nil
+        }
     }
 
     // MARK: Actions
@@ -680,21 +736,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         }
     }
 
-    @objc private func setScreenCount(_ sender: NSMenuItem) {
-        settings.screenCount = sender.tag
+    @objc private func selectLayout(_ sender: NSMenuItem) {
+        guard let preset = sender.representedObject as? SpaceLayoutPreset else { return }
+        space.setLayout(preset)
+    }
+
+    @objc private func saveLayout() {
+        let a = NSAlert()
+        a.messageText = "Save Layout"
+        a.informativeText = "Name for the current arrangement of screens:"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = space.layout.name.hasPrefix("My ") ? space.layout.name : "My Layout"
+        a.accessoryView = field
+        a.addButton(withTitle: "Save"); a.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        guard a.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty else { return }
+        var l = space.layout
+        l.name = field.stringValue
+        settings.savedLayouts.removeAll { $0.name == l.name }
+        settings.savedLayouts.append(l)
         settings.save()
-        publishSourceSnapshot()
-        if screensWanted { createDisplays() }
+        space.setLayout(l)
     }
 
-    @objc private func setDistance(_ sender: NSMenuItem) {
-        settings.layout.radius = Double(sender.tag) / 100
-        applyLayout()
+    @objc private func deleteLayout(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        settings.savedLayouts.removeAll { $0.name == name }
+        settings.save()
     }
 
-    @objc private func setSize(_ sender: NSMenuItem) {
-        settings.layout.screenSpanDegrees = Double(sender.tag)
-        applyLayout()
+    @objc private func toggleSeeThrough() {
+        settings.seeThrough.toggle(); settings.save()
+        space.seeThroughEnabled = settings.seeThrough
+    }
+
+    @objc private func toggleLookToFocus() {
+        settings.lookToFocus.toggle(); settings.save()
+        space.lookToFocusEnabled = settings.lookToFocus
     }
 
     @objc private func setLatency(_ sender: NSMenuItem) {
@@ -705,8 +783,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
     }
 
     @objc private func toggleCurved() {
-        settings.layout.curvature = settings.layout.curvature > 0 ? 0 : 1
-        applyLayout()
+        let curved = space.layout.screens.first?.curvature ?? 1 > 0
+        space.setCurvature(curved ? 0 : 1)
     }
 
     private func nudgeLatency(_ deltaMs: Int) {
@@ -738,8 +816,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         settings.save()
         applyMotionMode()
         recenter()
-        // Car mode changes the picture size (room to slide), so rebuild the layout.
-        if let v = glassesWindow?.contentView as? SpaceView { v.layout = settings.layout }
     }
 
     @objc private func setCarStrength(_ sender: NSMenuItem) {
@@ -801,10 +877,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/XrealSpaces.log"))
     }
 
-    private func applyLayout() {
-        settings.save()
-        for w in [glassesWindow, previewWindow] { (w?.contentView as? SpaceView)?.layout = settings.layout }
-    }
 
     // MARK: Menu
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -833,7 +905,47 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
         if settings.motionMode == .vehicle {
             menu.addItem(disabled("   Keep the MacBook on a seat or console"))
         }
-        menu.addItem(submenu("Extra Screens", options: [(0, "None"), (1, "1"), (2, "2")], current: settings.screenCount, action: #selector(setScreenCount(_:))))
+        // Layouts: presets and saved arrangements.
+        let layoutItem = NSMenuItem(title: "Layout: \(space.layout.name)", action: nil, keyEquivalent: "")
+        let lm = NSMenu()
+        for p in SpaceLayoutPreset.builtIn {
+            let it = item(p.name, #selector(selectLayout(_:)))
+            it.representedObject = p
+            it.state = space.layout.name == p.name ? .on : .off
+            lm.addItem(it)
+        }
+        if !settings.savedLayouts.isEmpty {
+            lm.addItem(.separator())
+            for p in settings.savedLayouts {
+                let it = item(p.name, #selector(selectLayout(_:)))
+                it.representedObject = p
+                it.state = space.layout.name == p.name ? .on : .off
+                lm.addItem(it)
+            }
+            let del = NSMenuItem(title: "Delete Saved Layout", action: nil, keyEquivalent: "")
+            let dm = NSMenu()
+            for p in settings.savedLayouts {
+                let it = item(p.name, #selector(deleteLayout(_:)))
+                it.representedObject = p.name
+                dm.addItem(it)
+            }
+            del.submenu = dm
+            lm.addItem(del)
+        }
+        lm.addItem(.separator())
+        lm.addItem(item("Save Current Layout…", #selector(saveLayout)))
+        let curved = item("Curved Screens", #selector(toggleCurved))
+        curved.state = (space.layout.screens.first?.curvature ?? 1) > 0 ? .on : .off
+        lm.addItem(curved)
+        layoutItem.submenu = lm
+        menu.addItem(layoutItem)
+        let ltf = item("Look to Focus", #selector(toggleLookToFocus))
+        ltf.state = settings.lookToFocus ? .on : .off
+        menu.addItem(ltf)
+        let seeThroughItem = item("See-Through When Looking Down", #selector(toggleSeeThrough))
+        seeThroughItem.state = settings.seeThrough ? .on : .off
+        menu.addItem(seeThroughItem)
+        menu.addItem(item("Virtual Glasses (preview & arrange)", #selector(showPreview)))
         if settings.outputMode == .macTracked {
             menu.addItem(disabled(String(format: "Latency: %.0f ms   (⌃⌥← / ⌃⌥→ to tune)", settings.extraPrediction * 1000)))
         }
@@ -861,19 +973,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Scre
                            current: Int((settings.carCompensationStrength * 100).rounded()), action: #selector(setCarStrength(_:))))
         if settings.outputMode == .macTracked {
             am.addItem(.separator())
-            am.addItem(submenu("Distance", options: [(100, "Near (1.0 m)"), (150, "Medium (1.5 m)"), (220, "Far (2.2 m)")],
-                               current: Int(settings.layout.radius * 100), action: #selector(setDistance(_:))))
-            am.addItem(submenu("Screen Size", options: [(30, "Small (30°)"), (40, "Medium (40°)"), (50, "Large (50°)"), (60, "Huge (60°)")],
-                               current: Int(settings.layout.screenSpanDegrees), action: #selector(setSize(_:))))
             am.addItem(submenu("Latency Compensation", options: [(0, "0 ms"), (10, "10 ms"), (20, "20 ms"), (30, "30 ms"), (40, "40 ms")],
                                current: Int((settings.extraPrediction * 1000).rounded()), action: #selector(setLatency(_:))))
-            let curved = item("Curved Layout", #selector(toggleCurved))
-            curved.state = settings.layout.curvature > 0 ? .on : .off
-            am.addItem(curved)
             let smooth = item("Steady Screens (smoothing)", #selector(toggleSmoothing))
             smooth.state = settings.smoothingMinCutoff != nil ? .on : .off
             am.addItem(smooth)
-            am.addItem(item("Preview Window", #selector(showPreview)))
         }
         am.addItem(.separator())
         am.addItem(item(recorder.isRecording ? "Stop Recording Motion" : "Record Motion (for tuning)", #selector(toggleRecording)))

@@ -5,20 +5,21 @@ import simd
 import XrealSpacesCore
 
 /// Source of screen textures for the renderer. Called from the render thread: must be thread-safe.
-protocol ScreenSource: AnyObject {
+protocol TextureSource: AnyObject {
     var screenCount: Int { get }
     /// Latest frame plus a sequence number that changes whenever the content changes.
     func frame(for index: Int) -> (CVMetalTexture, MTLTexture, Int)?
     func aspect(for index: Int) -> Double
 }
 
-/// NSView backed by a CAMetalLayer that renders the virtual screens in 3D.
-/// Rendering runs on a dedicated high-priority thread driven by CAMetalDisplayLink, so menu tracking,
-/// timers and window updates on the main thread cannot delay frames.
+/// NSView backed by a CAMetalLayer that renders the space: placed screens, handles, the space pointer
+/// and (in the preview) a room grid. Rendering runs on a dedicated high-priority thread driven by
+/// CAMetalDisplayLink, so menu tracking, timers and window updates on the main thread cannot delay frames.
 final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let solidPipeline: MTLRenderPipelineState
     private let dummyTexture: MTLTexture
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
     private var metalLink: CAMetalDisplayLink?
@@ -28,10 +29,10 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
 
     // Shared with the render thread.
     private let configLock = NSLock()
-    private weak var _source: ScreenSource?
-    private var _layout = ScreenLayout()
+    private weak var _source: TextureSource?
     private var _diagonalFOV = 52.0
     private var _poseProvider: ((Double) -> simd_quatd)?
+    private var _sceneProvider: ((Double) -> SceneState)?
     private var _flat = false
     /// Flat mode: fraction of the canvas width kept free on each side (given the canvas width in px),
     /// and the current horizontal slide of the picture in pixels. Called on the render thread.
@@ -39,17 +40,16 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     var flatPanProvider: (() -> Double)?
     /// Flat side-by-side composition (glasses-anchored mode): no head pose, screens fill the canvas.
     var flat: Bool { get { configLock.withLock { _flat } } set { configLock.withLock { _flat = newValue } } }
-    var source: ScreenSource? { get { configLock.withLock { _source } } set { configLock.withLock { _source = newValue } } }
-    var layout: ScreenLayout { get { configLock.withLock { _layout } } set { configLock.withLock { _layout = newValue } } }
+    var source: TextureSource? { get { configLock.withLock { _source } } set { configLock.withLock { _source = newValue } } }
     var diagonalFOV: Double { get { configLock.withLock { _diagonalFOV } } set { configLock.withLock { _diagonalFOV = newValue } } }
-    /// Returns the head orientation to render for a target present time (CACurrentMediaTime clock).
+    /// Head orientation for a target present time (CACurrentMediaTime clock).
     var poseProvider: ((Double) -> simd_quatd)? { get { configLock.withLock { _poseProvider } } set { configLock.withLock { _poseProvider = newValue } } }
+    /// What to draw for a target present time. Must be cheap and thread-safe.
+    var sceneProvider: ((Double) -> SceneState)? { get { configLock.withLock { _sceneProvider } } set { configLock.withLock { _sceneProvider = newValue } } }
     /// Called on the main thread.
     var onFrameStats: ((_ fps: Double, _ cpuMs: Double) -> Void)?
-
-    // Mouse-drag simulated head pose for the preview window.
-    var mouseLook = false
-    private var simYaw = 0.0, simPitch = 0.0
+    /// Mouse/keyboard events forwarded to the owner (preview window interaction).
+    weak var inputDelegate: SpaceViewInputDelegate?
 
     /// Mipmapped copies of the captured screens (render thread only). Minifying ~2x without mipmaps
     /// makes text shimmer under sub-pixel head motion.
@@ -64,9 +64,15 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     /// Sample the head pose this long before the frame's present time (late latching).
     var poseLeadTime = 0.003
 
-    private struct MeshKey: Equatable { var layout: ScreenLayout; var count: Int; var aspects: [Double]; var flat: Bool; var canvasAspect: Double; var inset: Double }
-    private var meshKey: MeshKey?
-    private var meshBuffers: [(MTLBuffer, Int)] = []
+    private struct MeshKey: Equatable { var placement: ScreenPlacement; var aspect: Double }
+    private var meshCache: [UUID: (key: MeshKey, buffer: MTLBuffer, count: Int)] = [:]
+    private struct FlatKey: Equatable { var aspects: [Double]; var canvasAspect: Double; var inset: Double }
+    private var flatKey: FlatKey?
+    private var flatBuffers: [(MTLBuffer, Int)] = []
+    private lazy var gridBuffer: (MTLBuffer, Int)? = {
+        let g = OverlayGeometry.roomGrid()
+        return g.withUnsafeBytes { raw in device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, g.count) } }
+    }()
 
     private var frameCounter = 0
     private var statsStart = CACurrentMediaTime()
@@ -82,6 +88,14 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         desc.fragmentFunction = lib.makeFunction(name: "screen_fragment")
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        let sd = MTLRenderPipelineDescriptor()
+        sd.vertexFunction = lib.makeFunction(name: "solid_vertex")
+        sd.fragmentFunction = lib.makeFunction(name: "solid_fragment")
+        sd.colorAttachments[0].pixelFormat = .bgra8Unorm
+        sd.colorAttachments[0].isBlendingEnabled = true
+        sd.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        sd.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        solidPipeline = try device.makeRenderPipelineState(descriptor: sd)
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
         dummyTexture = device.makeTexture(descriptor: td)!
         super.init(frame: frame)
@@ -145,33 +159,49 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         renderThread = nil
     }
 
+    // MARK: Input (preview window)
     override var acceptsFirstResponder: Bool { true }
-    override func mouseDragged(with event: NSEvent) {
-        guard mouseLook else { return }
-        simYaw -= Double(event.deltaX) * 0.004
-        simPitch = max(-1.2, min(1.2, simPitch - Double(event.deltaY) * 0.004))
+    override func mouseMoved(with event: NSEvent) { inputDelegate?.spaceView(self, mouse: event, phase: .moved) }
+    override func mouseDown(with event: NSEvent) { inputDelegate?.spaceView(self, mouse: event, phase: .down) }
+    override func mouseDragged(with event: NSEvent) { inputDelegate?.spaceView(self, mouse: event, phase: .dragged) }
+    override func mouseUp(with event: NSEvent) { inputDelegate?.spaceView(self, mouse: event, phase: .up) }
+    override func scrollWheel(with event: NSEvent) { inputDelegate?.spaceView(self, scroll: event) }
+    override func keyDown(with event: NSEvent) {
+        if inputDelegate?.spaceView(self, key: event) != true { super.keyDown(with: event) }
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
 
-    private func simulatedPose() -> simd_quatd {
-        simd_quatd(angle: simYaw, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: simPitch, axis: SIMD3(1, 0, 0))
+    /// Projection used by the renderer (exposed so input code can turn view points into rays).
+    func projection(aspect: Double) -> simd_float4x4 {
+        Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
     }
 
+    // MARK: Rendering
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
         render(drawable: update.drawable, targetTime: update.targetPresentationTimestamp)
+    }
+
+    private func makeBuffer<T>(_ items: [T]) -> MTLBuffer? {
+        guard !items.isEmpty else { return nil }
+        return items.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }
     }
 
     private func render(drawable: CAMetalDrawable, targetTime: CFTimeInterval) {
         guard inflight.wait(timeout: .now() + 0.004) == .success else { return }
         guard let cmd = queue.makeCommandBuffer() else { inflight.signal(); return }
-        let (source, layout, diagonalFOV, poseProvider, flat) = configLock.withLock { (_source, _layout, _diagonalFOV, _poseProvider, _flat) }
+        let (source, diagonalFOV, poseProvider, sceneProvider, flat) = configLock.withLock { (_source, _diagonalFOV, _poseProvider, _sceneProvider, _flat) }
         let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
 
         // Refresh mipmapped copies of any screen whose content changed (GPU blit + mip generation).
         var held: [CVMetalTexture] = []
-        let count = source?.screenCount ?? 2
-        var screenTextures: [MTLTexture?] = []
-        for i in 0..<count {
-            guard let f = source?.frame(for: i) else { screenTextures.append(nil); continue }
+        let textureCount = source?.screenCount ?? 0
+        var textures: [MTLTexture?] = []
+        for i in 0..<textureCount {
+            guard let f = source?.frame(for: i) else { textures.append(nil); continue }
             let src = f.1
             var entry = mipTextures[i]
             if entry == nil || entry!.texture.width != src.width || entry!.texture.height != src.height {
@@ -189,7 +219,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
                 entry = e
             }
             mipTextures[i] = entry
-            screenTextures.append(entry?.texture)
+            textures.append(entry?.texture)
         }
 
         // Late latching: wait until just before the frame is due, then read the freshest head pose.
@@ -197,14 +227,16 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         let wait = latchAt - CACurrentMediaTime()
         if wait > 0, wait < 0.012 { Thread.sleep(forTimeInterval: wait) }
         let t0 = CACurrentMediaTime()
-        let orientation = mouseLook ? simulatedPose() : (poseProvider?(targetTime) ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
+        let scene = sceneProvider?(targetTime) ?? SceneState()
+        let head = scene.headOverride ?? poseProvider?(targetTime) ?? simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
         let aspect = Double(size.width / max(size.height, 1))
-        let proj = Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
-        var vp = flat ? matrix_identity_float4x4 : proj * Projection.view(orientation: orientation)
-        if flat, let pan = flatPanProvider?(), pan != 0 {
-            vp.columns.3.x = Float(pan * 2 / Double(size.width))    // slide in NDC
+        let viewProj: simd_float4x4
+        if let cam = scene.cameraView {
+            viewProj = Projection.perspective(fovY: scene.cameraFOV * .pi / 180, aspect: aspect) * cam
+        } else {
+            viewProj = projection(aspect: aspect) * Projection.view(orientation: head)
         }
-        let inset = flat ? (flatInsetProvider?(Double(size.width)) ?? 0) : 0
+        let anchored = viewProj * simd_float4x4(simd_quatf(vector: SIMD4<Float>(scene.anchorRotation.vector)))
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -212,29 +244,70 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)  // black = transparent on the glasses
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { inflight.signal(); return }
-        enc.setRenderPipelineState(pipeline)
 
-        let key = MeshKey(layout: layout, count: count, aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 },
-                          flat: flat, canvasAspect: aspect, inset: inset)
-        if key != meshKey {
-            meshKey = key
-            let flatMeshes = flat ? FlatLayout.sideBySide(aspects: key.aspects, canvasAspect: aspect, inset: inset) : []
-            meshBuffers = (0..<count).compactMap { i in
-                let mesh = flat ? flatMeshes[i] : layout.mesh(index: i, count: count, aspect: key.aspects[i])
-                return mesh.withUnsafeBytes { raw in
-                    device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, mesh.count) }
+        // Room grid (preview / simulator): locked to the real world, so it uses the true head only.
+        if scene.roomGrid, let (grid, n) = gridBuffer {
+            enc.setRenderPipelineState(solidPipeline)
+            var m = viewProj
+            enc.setVertexBuffer(grid, offset: 0, index: 0)
+            enc.setVertexBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: n)
+        }
+
+        // Head marker (overview camera): the glasses' field of view.
+        if let h = scene.headMarker, let b = makeBuffer(OverlayGeometry.viewFrustum(head: h)) {
+            enc.setRenderPipelineState(solidPipeline)
+            var m = viewProj
+            enc.setVertexBuffer(b, offset: 0, index: 0)
+            enc.setVertexBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: b.length / MemoryLayout<ColoredVertex>.stride)
+        }
+
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentSamplerState(sampler, index: 0)
+        if flat {
+            drawFlat(enc: enc, textures: textures, aspect: aspect, width: Double(size.width), source: source)
+        } else {
+            for s in scene.screens {
+                let tex = s.textureIndex < textures.count ? textures[s.textureIndex] : nil
+                let a = (s.textureIndex < textureCount ? source?.aspect(for: s.textureIndex) : nil) ?? s.aspect
+                let key = MeshKey(placement: s.placement, aspect: a)
+                if meshCache[s.placement.id]?.key != key {
+                    let mesh = s.placement.mesh(aspect: a)
+                    if let b = makeBuffer(mesh) { meshCache[s.placement.id] = (key, b, mesh.count) }
+                }
+                guard let m = meshCache[s.placement.id] else { continue }
+                var u = Uniforms(mvp: anchored, tint: SIMD4(1, 1, 1, s.alpha), edgeSoftness: 0.004, hasTexture: tex == nil ? 0 : 1)
+                enc.setVertexBuffer(m.buffer, offset: 0, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentTexture(tex ?? dummyTexture, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: m.count)
+            }
+            if meshCache.count > scene.screens.count * 2 + 8 {
+                let live = Set(scene.screens.map(\.placement.id))
+                meshCache = meshCache.filter { live.contains($0.key) }
+            }
+
+            // Overlays: handles and the space pointer.
+            var overlay: [ColoredVertex] = []
+            if scene.showHandles {
+                for s in scene.screens where s.alpha > 0.05 {
+                    let a = (s.textureIndex < textureCount ? source?.aspect(for: s.textureIndex) : nil) ?? s.aspect
+                    overlay += OverlayGeometry.handles(for: s.placement, aspect: a, hover: scene.hover, dragging: scene.dragging)
                 }
             }
-        }
-        enc.setFragmentSamplerState(sampler, index: 0)
-        for (i, (buffer, vertexCount)) in meshBuffers.enumerated() {
-            let tex = i < screenTextures.count ? screenTextures[i] : nil
-            var u = Uniforms(mvp: vp, tint: SIMD4(1, 1, 1, 1), edgeSoftness: 0.004, hasTexture: tex == nil ? 0 : 1)
-            enc.setVertexBuffer(buffer, offset: 0, index: 0)
-            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-            enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-            enc.setFragmentTexture(tex ?? dummyTexture, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: vertexCount)
+            if let c = scene.cursor {
+                let d = scene.screens.map(\.placement.distance).min() ?? 1.5
+                overlay += OverlayGeometry.cursor(yaw: c.yaw, pitch: c.pitch, distance: d * 0.97)
+            }
+            if let b = makeBuffer(overlay) {
+                enc.setRenderPipelineState(solidPipeline)
+                var m = anchored
+                enc.setVertexBuffer(b, offset: 0, index: 0)
+                enc.setVertexBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: overlay.count)
+            }
         }
         enc.endEncoding()
         let sem = inflight
@@ -254,6 +327,38 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
             frameCounter = 0; cpuAccum = 0; statsStart = now
         }
     }
+
+    /// Glasses-anchored mode: the screens side by side, flat, filling the canvas the glasses anchor.
+    private func drawFlat(enc: MTLRenderCommandEncoder, textures: [MTLTexture?], aspect: Double, width: Double, source: TextureSource?) {
+        var vp = matrix_identity_float4x4
+        if let pan = flatPanProvider?(), pan != 0 { vp.columns.3.x = Float(pan * 2 / width) }
+        let inset = flatInsetProvider?(width) ?? 0
+        let count = textures.count
+        let key = FlatKey(aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 }, canvasAspect: aspect, inset: inset)
+        if key != flatKey {
+            flatKey = key
+            flatBuffers = FlatLayout.sideBySide(aspects: key.aspects, canvasAspect: aspect, inset: inset).compactMap { m in makeBuffer(m).map { ($0, m.count) } }
+        }
+        for (i, (buffer, n)) in flatBuffers.enumerated() {
+            let tex = i < textures.count ? textures[i] : nil
+            var u = Uniforms(mvp: vp, tint: SIMD4(1, 1, 1, 1), edgeSoftness: 0.004, hasTexture: tex == nil ? 0 : 1)
+            enc.setVertexBuffer(buffer, offset: 0, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+            enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+            enc.setFragmentTexture(tex ?? dummyTexture, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: n)
+        }
+    }
+}
+
+enum MousePhase { case moved, down, dragged, up }
+
+/// Receives input from a SpaceView (used by the preview window / virtual glasses).
+protocol SpaceViewInputDelegate: AnyObject {
+    func spaceView(_ view: SpaceView, mouse event: NSEvent, phase: MousePhase)
+    func spaceView(_ view: SpaceView, scroll event: NSEvent)
+    /// Return true if handled.
+    func spaceView(_ view: SpaceView, key event: NSEvent) -> Bool
 }
 
 /// Must match `Uniforms` in Shaders.swift.

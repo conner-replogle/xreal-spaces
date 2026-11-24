@@ -15,30 +15,30 @@ final class VirtualDisplayManager {
 
     static let vendorID: UInt32 = 0x5853   // arbitrary, distinguishes our displays
     private(set) var displays: [CGVirtualDisplay] = []
-    private(set) var spec: Spec?
+    private(set) var specs: [Spec] = []
 
     var displayIDs: [CGDirectDisplayID] { displays.map(\.displayID) }
 
     func isOurs(_ id: CGDirectDisplayID) -> Bool { displayIDs.contains(id) }
 
-    /// Creates `count` displays. Existing displays are kept when the spec matches, so streams
-    /// on them are never disturbed (works around SCK bug FB17797423 on reconnects).
-    func ensure(count: Int, spec: Spec) {
-        if spec != self.spec {
-            destroyAll()
-            self.spec = spec
-        }
-        while displays.count > count { displays.removeLast() }
-        while displays.count < count {
+    /// Makes the virtual displays match `wanted` (one spec per display, in order). Displays whose spec
+    /// is unchanged are kept, so their capture streams are not disturbed (SCK bug FB17797423 on reconnects);
+    /// from the first changed index on, displays are recreated.
+    func ensure(specs wanted: [Spec]) {
+        var keep = 0
+        while keep < min(displays.count, wanted.count), specs[keep] == wanted[keep] { keep += 1 }
+        while displays.count > keep { displays.removeLast(); specs.removeLast() }
+        while displays.count < wanted.count {
             let index = displays.count
-            guard let d = makeDisplay(index: index, spec: spec) else { break }
+            guard let d = makeDisplay(index: index, spec: wanted[index]) else { break }
             displays.append(d)
+            specs.append(wanted[index])
         }
     }
 
     func destroyAll() {
         displays.removeAll()
-        spec = nil
+        specs.removeAll()
     }
 
     private func makeDisplay(index: Int, spec: Spec) -> CGVirtualDisplay? {
@@ -48,12 +48,14 @@ final class VirtualDisplayManager {
         desc.name = "XR Screen \(index + 1)"
         desc.maxPixelsWide = UInt32(spec.pointsWide * scale)
         desc.maxPixelsHigh = UInt32(spec.pointsHigh * scale)
-        // ~27" 16:9 physical size gives macOS a sensible default DPI.
-        let mmWide = 597.0
-        desc.sizeInMillimeters = CGSize(width: mmWide, height: mmWide * Double(spec.pointsHigh) / Double(spec.pointsWide))
+        // ~27" 1920-point-wide panel density (0.31 mm per point) gives macOS a sensible default DPI.
+        let mmPerPoint = 597.0 / 1920
+        desc.sizeInMillimeters = CGSize(width: Double(spec.pointsWide) * mmPerPoint, height: Double(spec.pointsHigh) * mmPerPoint)
         desc.vendorID = Self.vendorID
-        desc.productID = 0x0100 + UInt32(index)
-        desc.serialNum = 0x5100 + UInt32(index)
+        // Distinct IDs per shape so macOS keeps separate saved settings for portrait/ultrawide screens.
+        let shape: UInt32 = spec.pointsHigh > spec.pointsWide ? 0x0200 : (spec.pointsWide >= spec.pointsHigh * 3 ? 0x0300 : 0x0100)
+        desc.productID = shape + UInt32(index)
+        desc.serialNum = 0x5100 + shape + UInt32(index)
         desc.terminationHandler = { _, display in
             Log.info("vdisplay", "terminated display \(display?.displayID ?? 0)")
         }

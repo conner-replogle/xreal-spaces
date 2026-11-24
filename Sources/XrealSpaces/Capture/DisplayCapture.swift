@@ -42,9 +42,11 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(fps: Double = 60) async throws {
         // A freshly created virtual display can take a moment to appear in SCShareableContent.
         var scDisplay: SCDisplay?
+        var ownApp: SCRunningApplication?
         for attempt in 0..<20 {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             scDisplay = content.displays.first { $0.displayID == displayID }
+            ownApp = content.applications.first { $0.processID == ProcessInfo.processInfo.processIdentifier }
             if scDisplay != nil { break }
             if attempt == 0 { Log.info("capture", "waiting for display \(displayID) to appear in SCShareableContent") }
             try await Task.sleep(nanoseconds: 250_000_000)
@@ -65,7 +67,10 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.showsCursor = true
         cfg.capturesAudio = false
 
-        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        // Leave out our own windows (the Virtual Glasses viewer, the glasses view) — otherwise capturing the
+        // screen they sit on shows them inside themselves.
+        let filter = ownApp.map { SCContentFilter(display: scDisplay, excludingApplications: [$0], exceptingWindows: []) }
+            ?? SCContentFilter(display: scDisplay, excludingWindows: [])
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()

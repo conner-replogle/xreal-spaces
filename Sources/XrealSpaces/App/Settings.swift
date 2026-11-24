@@ -19,15 +19,14 @@ struct Settings: Codable, Equatable {
     var carSlideMarginDegrees = 6.0
     var carCompensationStrength = 1.0
     var canvasPixelsPerDegree = 41.5
-    /// Show the MacBook's own screen in the glasses (straight ahead).
-    var mirrorMainDisplay = true
-    /// Extra virtual screens, created only while the glasses are showing them.
-    var screenCount = 1
-    var pointsWide = 1920
-    var pointsHigh = 1080
-    var hiDPI = true
     var refreshRate = 60.0
-    var layout = ScreenLayout()
+    /// The arrangement of screens in the space (MacBook screen + virtual screens), and saved layouts.
+    var space = SpaceLayoutPreset.dual
+    var savedLayouts: [SpaceLayoutPreset] = []
+    /// Fade the screens out while looking down (keyboard, phone), back in when looking up.
+    var seeThrough = true
+    /// Move the pointer to the screen you look at after a short dwell.
+    var lookToFocus = true
     /// Diagonal field of view of the glasses, degrees (XREAL 1S ≈ 52°).
     var diagonalFOV = 52.0
     /// Extra prediction added on top of sample age, seconds (display scan-out latency).
@@ -49,7 +48,7 @@ struct Settings: Codable, Equatable {
     /// Force a specific output display (CGDirectDisplayID) instead of auto-detecting the glasses.
     var outputDisplayOverride: UInt32? = nil
 
-    private static let key = "settings.v6"
+    private static let key = "settings.v7"
 
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }
