@@ -21,8 +21,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private let recorder = MotionRecorder()
     private let windowRescuer = WindowRescuer()
     private lazy var space = SpaceController(layout: settings.space)
+    private lazy var spacePointer: SpacePointer = {
+        let p = SpacePointer(space: space)
+        p.displayFor = { [weak self] src in self?.displayID(for: src) }
+        p.glassesDisplay = { [weak self] in self?.glassesTarget() }
+        p.glassesWindow = { [weak self] in self?.glassesWindow }
+        p.setGuardEnabled = { [weak self] on in self?.cursorGuard.paused = !on }
+        return p
+    }()
     private var headUpdateTimer: Timer?
     private var preview: PreviewController?
+    private let settingsWindow = SettingsWindowController()
     private var statusItem: NSStatusItem!
     private var glassesWindow: NSWindow?
     private var hotKey: HotKey?
@@ -183,6 +192,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
         if args.contains("--imu-probe") { startImuProbe(); return }
         if args.contains("--preview") { showPreview() }
+        if args.contains("--settings") { showSettings() }
         if args.contains("--glasses") || settings.autoStartOnPlug && GlassesLink.findGlassesDisplay(excluding: displays.displayIDs) != nil && !args.contains("--preview") {
             startGlasses()
         }
@@ -190,6 +200,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        spacePointer.stop()
         if glassesModeApplied == .glassesAnchored { control.setAndWait(.setUltraWide, 0) }
         recorder.stop()
         cursorGuard.stop()
@@ -419,7 +430,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         windowRescuer.start()
         startWatchdog()
-        if settings.outputMode == .glassesAnchored { startAutoRecenter() } else { startHeadUpdates() }
+        if settings.outputMode == .glassesAnchored { startAutoRecenter() } else { startHeadUpdates(); spacePointer.start() }
         if settings.outputMode == .macTracked, settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
             statusMessage = "Calibrating: set the glasses down for 3 seconds once"
         }
@@ -451,6 +462,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     /// Takes the 3D view and cursor guard down but keeps the session (and virtual screens).
     private func removeGlassesView() {
+        spacePointer.stop()
+        cursorGuard.paused = false
         watchdog?.invalidate()
         watchdog = nil
         autoRecenterTimer?.invalidate()
@@ -712,7 +725,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     @objc private func setOutputMode(_ sender: NSMenuItem) {
-        let mode = OutputMode.allCases[sender.tag]
+        applyOutputMode(OutputMode.allCases[sender.tag])
+    }
+
+    private func applyOutputMode(_ mode: OutputMode) {
         guard mode != settings.outputMode else { return }
         settings.outputMode = mode
         settings.save()
@@ -741,7 +757,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.setLayout(preset)
     }
 
-    @objc private func saveLayout() {
+    @objc private func saveLayoutFromMenu() {
         let a = NSAlert()
         a.messageText = "Save Layout"
         a.informativeText = "Name for the current arrangement of screens:"
@@ -764,6 +780,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         settings.savedLayouts.removeAll { $0.name == name }
         settings.save()
     }
+
+    @objc private func showSettings() { settingsWindow.show(actions: self) }
 
     @objc private func toggleSeeThrough() {
         settings.seeThrough.toggle(); settings.save()
@@ -873,7 +891,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
-    @objc private func openLog() {
+    @objc private func openLogFile() {
         NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/XrealSpaces.log"))
     }
 
@@ -933,7 +951,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             lm.addItem(del)
         }
         lm.addItem(.separator())
-        lm.addItem(item("Save Current Layout…", #selector(saveLayout)))
+        lm.addItem(item("Save Current Layout…", #selector(saveLayoutFromMenu)))
         let curved = item("Curved Screens", #selector(toggleCurved))
         curved.state = (space.layout.screens.first?.curvature ?? 1) > 0 ? .on : .off
         lm.addItem(curved)
@@ -946,6 +964,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         seeThroughItem.state = settings.seeThrough ? .on : .off
         menu.addItem(seeThroughItem)
         menu.addItem(item("Virtual Glasses (preview & arrange)", #selector(showPreview)))
+        let prefs = item("Settings…", #selector(showSettings))
+        prefs.keyEquivalent = ","
+        menu.addItem(prefs)
         if settings.outputMode == .macTracked {
             menu.addItem(disabled(String(format: "Latency: %.0f ms   (⌃⌥← / ⌃⌥→ to tune)", settings.extraPrediction * 1000)))
         }
@@ -982,7 +1003,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         am.addItem(.separator())
         am.addItem(item(recorder.isRecording ? "Stop Recording Motion" : "Record Motion (for tuning)", #selector(toggleRecording)))
         am.addItem(item("Reset Head Tracking", #selector(resetTracking)))
-        am.addItem(item("Open Log", #selector(openLog)))
+        am.addItem(item("Open Log", #selector(openLogFile)))
         adv.submenu = am
         menu.addItem(adv)
         menu.addItem(.separator())
@@ -1062,4 +1083,65 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                                      yaw, pitch, st.isStill ? 1 : 0, st.biasCalibrated ? 1 : 0, s.temperatureC))
         }
     }
+}
+
+// MARK: - Settings window
+
+extension AppController: SettingsActions {
+    var currentSettings: Settings { settings }
+    var currentLayout: SpaceLayoutPreset { space.layout }
+
+    var calibrationStatus: String {
+        if tracker.gyroBiasMeasuredThisSession != nil { return "Calibrated this session" }
+        if settings.savedGyroBias != nil { return "Using saved calibration" }
+        return "Not yet — set the glasses down for 3 s"
+    }
+
+    var glassesStatus: String {
+        let usb = GlassesLink.usbDevices()
+        guard let g = usb.first else { return "Not connected" }
+        return glassesWindow != nil ? "\(g.name) — showing screens" : "\(g.name) — connected"
+    }
+
+    func apply(_ change: (inout Settings) -> Void) {
+        var new = settings
+        change(&new)
+        let old = settings
+        let targetMode = new.outputMode
+        new.outputMode = old.outputMode           // applied below through the safe session restart
+        settings = new
+        settings.save()
+        if new.motionMode != old.motionMode || new.smoothingMinCutoff != old.smoothingMinCutoff { applyMotionMode() }
+        space.lookToFocusEnabled = settings.lookToFocus
+        space.seeThroughEnabled = settings.seeThrough
+        publishSourceSnapshot()
+        if targetMode != old.outputMode { applyOutputMode(targetMode) }
+    }
+
+    func chooseLayout(_ p: SpaceLayoutPreset) { space.setLayout(p) }
+
+    func saveLayout(named name: String) {
+        guard !name.isEmpty else { return }
+        var l = space.layout
+        l.name = name
+        settings.savedLayouts.removeAll { $0.name == name }
+        settings.savedLayouts.append(l)
+        settings.save()
+        space.setLayout(l)
+    }
+
+    func deleteLayout(named name: String) {
+        settings.savedLayouts.removeAll { $0.name == name }
+        settings.save()
+    }
+
+    func setGlassesBrightness(_ level: Int) {
+        control.connect { [control] ok in
+            guard ok else { return }
+            control.set(.brightness, UInt32(max(0, min(9, level)))) { Log.info("control", "brightness \(level): \($0)") }
+        }
+    }
+
+    func showVirtualGlasses() { showPreview() }
+    func openLog() { openLogFile() }
 }

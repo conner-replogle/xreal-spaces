@@ -49,6 +49,8 @@ final class CursorGuard {
     private var timer: Timer?
     private var lastGood: CGPoint?
     var blockedDisplay: CGDirectDisplayID?
+    /// Paused while the pointer is deliberately in the space (on the glasses display).
+    var paused = false
     /// Where to put the pointer if it is on the blocked display with no known-good position (e.g. the
     /// middle of the MacBook screen). Must be on a different, verified-safe display.
     var fallbackDisplay: CGDirectDisplayID?
@@ -68,7 +70,7 @@ final class CursorGuard {
     }
 
     private func check() {
-        guard let id = blockedDisplay, let loc = CGEvent(source: nil)?.location else { return }   // global CG coords
+        guard !paused, let id = blockedDisplay, let loc = CGEvent(source: nil)?.location else { return }   // global CG coords
         // Fail-safe: only ever block a display that is clearly separate. If it is the main display,
         // mirrored, or inactive, blocking it would trap the pointer, so do nothing.
         guard CGDisplayIsMain(id) == 0, CGDisplayIsInMirrorSet(id) == 0, CGDisplayIsActive(id) != 0 else {
