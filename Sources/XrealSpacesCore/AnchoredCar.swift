@@ -292,6 +292,49 @@ public struct AnchoredSpaceController: Sendable {
         return simd_quatd(angle: c.yaw, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: c.pitch, axis: SIMD3(1, 0, 0))
     }
 
+    /// An angular rectangle (degrees): centre yaw (+ left) / pitch (+ up) and half extents.
+    public struct AngularRect: Sendable, Equatable {
+        public var yaw: Double, pitch: Double, halfWidth: Double, halfHeight: Double
+        public init(yaw: Double, pitch: Double, halfWidth: Double, halfHeight: Double) {
+            self.yaw = yaw; self.pitch = pitch; self.halfWidth = halfWidth; self.halfHeight = halfHeight
+        }
+        func intersection(_ o: AngularRect) -> AngularRect? {
+            let x0 = max(yaw - halfWidth, o.yaw - o.halfWidth), x1 = min(yaw + halfWidth, o.yaw + o.halfWidth)
+            let y0 = max(pitch - halfHeight, o.pitch - o.halfHeight), y1 = min(pitch + halfHeight, o.pitch + o.halfHeight)
+            guard x1 > x0, y1 > y0 else { return nil }
+            return AngularRect(yaw: (x0 + x1) / 2, pitch: (y0 + y1) / 2, halfWidth: (x1 - x0) / 2, halfHeight: (y1 - y0) / 2)
+        }
+        func contains(_ o: AngularRect, tolerance: Double) -> Bool {
+            o.yaw - o.halfWidth >= yaw - halfWidth - tolerance && o.yaw + o.halfWidth <= yaw + halfWidth + tolerance &&
+            o.pitch - o.halfHeight >= pitch - halfHeight - tolerance && o.pitch + o.halfHeight <= pitch + halfHeight + tolerance
+        }
+    }
+
+    /// Content-aware recentering: only when part of a screen you can see falls outside the glasses' canvas
+    /// (for `needTime`, with the head reasonably steady). Looking at empty space or at the keyboard, or moving
+    /// within the canvas, never recenters.
+    /// - Parameters: head yaw/pitch relative to the car/room (rad); screens as angular rects in the same
+    ///   frame (yaw + left, degrees); view and canvas half extents (degrees).
+    public mutating func updateContentAware(now: Double, carHeading: Double, headYaw: Double, headPitch: Double, headSpeed: Double,
+                                            screens: [AngularRect], viewHalf: (w: Double, h: Double), canvasHalf: (w: Double, h: Double),
+                                            needTime: Double = 0.3, tolerance: Double = 0.5) -> Bool {
+        guard now - lastRecenter > config.minInterval else { return false }
+        let cam = camera(carHeading: carHeading)
+        let view = AngularRect(yaw: headYaw * 180 / .pi, pitch: headPitch * 180 / .pi, halfWidth: viewHalf.w, halfHeight: viewHalf.h)
+        let canvas = AngularRect(yaw: cam.yaw * 180 / .pi, pitch: cam.pitch * 180 / .pi, halfWidth: canvasHalf.w, halfHeight: canvasHalf.h)
+        let cutOff = screens.contains { s in
+            guard let visible = s.intersection(view) else { return false }
+            return !canvas.contains(visible, tolerance: tolerance)
+        }
+        guard cutOff, headSpeed < config.maxHeadSpeed else { steadySince = nil; return false }
+        if steadySince == nil { steadySince = now }
+        guard now - steadySince! >= needTime else { return false }
+        steadySince = nil
+        lastRecenter = now
+        recenters += 1
+        return true
+    }
+
     /// Whether to recenter now. Head yaw/pitch relative to the car (rad), head angular speed (°/s).
     public mutating func update(now: Double, carHeading: Double, headYaw: Double, headPitch: Double, headSpeed: Double) -> Bool {
         guard now - lastRecenter > config.minInterval else { return false }
@@ -313,7 +356,7 @@ extension AnchoredCarSimulator {
     /// Simulates the 3D re-anchoring design (`AnchoredSpaceController`). Content: the screen centre fixed at
     /// car-forward.
     public static func runReanchoring(truth: [TruthSample], config: Config, space: AnchoredSpaceController.Config = .init(),
-                                      full3D: Bool = false) -> Result {
+                                      full3D: Bool = false, contentAware: Bool = false) -> Result {
         let step = truth[1].time - truth[0].time
         func truthAt(_ t: Double) -> TruthSample { truth[min(max(Int((t / step).rounded()), 0), truth.count - 1)] }
         var rng = SimRandom(seed: config.pipeline.seed)
@@ -376,7 +419,12 @@ extension AnchoredCarSimulator {
                 continue
             }
             let speed = simd_length(pose.angularVelocity) * 180 / .pi
-            if ctl.update(now: t, carHeading: tracker.vehicleHeading, headYaw: hy, headPitch: hp, headSpeed: speed) {
+            let screen = AnchoredSpaceController.AngularRect(yaw: 0, pitch: 0, halfWidth: 20, halfHeight: 11.5)
+            let wants = contentAware
+                ? ctl.updateContentAware(now: t, carHeading: tracker.vehicleHeading, headYaw: hy, headPitch: hp, headSpeed: speed,
+                                         screens: [screen], viewHalf: (23, 14.5), canvasHalf: (38.9, 12.8))
+                : ctl.update(now: t, carHeading: tracker.vehicleHeading, headYaw: hy, headPitch: hp, headSpeed: speed)
+            if wants {
                 pending.append((t + config.glassesRecenterDelay, hy, hp, tracker.vehicleHeading))
             }
             for p in pending where p.apply <= t {

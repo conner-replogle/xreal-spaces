@@ -24,7 +24,7 @@ final class SpaceController {
     var lookToFocusEnabled = true
 
     // See-through fade and look-to-focus dwell.
-    private var fade: Float = 1
+    private(set) var fade: Float = 1
     private var lastUpdate = CACurrentMediaTime()
     private var lookCandidate: UUID?
     private var lookSince = 0.0

@@ -72,7 +72,7 @@ if flag("--anchored-car") {
             if let v = value("--pitch-thr").flatMap(Double.init) { sp.pitchThreshold = v }
             if let v = value("--max-speed").flatMap(Double.init) { sp.maxHeadSpeed = v }
             if let v = value("--steady").flatMap(Double.init) { sp.steadyTime = v }
-            let r = AnchoredCarSimulator.runReanchoring(truth: truth, config: c, space: sp, full3D: flag("--full3d"))
+            let r = AnchoredCarSimulator.runReanchoring(truth: truth, config: c, space: sp, full3D: flag("--full3d"), contentAware: flag("--content-aware"))
             print("\(kind.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) 3D re-anchor \(r)")
             continue
         }

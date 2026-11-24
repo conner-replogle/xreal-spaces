@@ -687,9 +687,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let yaw = atan2(-f.x, -f.z), pitch = asin(max(-1, min(1, f.y)))
         let speed = simd_length(pose.angularVelocity) * 180 / .pi
         let inCar = settings.motionMode == .vehicle
-        if anchorCtl.update(now: now, carHeading: inCar ? tracker.vehicleHeading : anchorCtl.headingAtAnchor,
-                            headYaw: yaw, headPitch: pitch, headSpeed: speed) {
-            glassesRecenter(reason: String(format: "view %.0f°/%.0f° from canvas centre", yaw * 180 / .pi, pitch * 180 / .pi))
+        // Recenter only when part of a screen you can see would be cut off by the canvas edge.
+        let screens: [AnchoredSpaceController.AngularRect] = space.fade < 0.2 ? [] : space.layout.screens.map { s in
+            AnchoredSpaceController.AngularRect(yaw: -s.yaw, pitch: s.pitch, halfWidth: s.widthDegrees / 2,
+                                                halfHeight: s.heightDegrees(aspect: space.aspect(s)) / 2)
+        }
+        let (focal, size) = sourceLock.withLock { (canvasFocal, canvasSize) }
+        let canvasHalf = (w: atan(Double(size.width) / 2 / focal) * 180 / .pi, h: atan(Double(size.height) / 2 / focal) * 180 / .pi)
+        if anchorCtl.updateContentAware(now: now, carHeading: inCar ? tracker.vehicleHeading : anchorCtl.headingAtAnchor,
+                                        headYaw: yaw, headPitch: pitch, headSpeed: speed,
+                                        screens: screens, viewHalf: (23, 14.5), canvasHalf: canvasHalf) {
+            glassesRecenter(reason: String(format: "screen cut off; view %.0f°/%.0f°", yaw * 180 / .pi, pitch * 180 / .pi))
         }
     }
 
