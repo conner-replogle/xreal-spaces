@@ -15,23 +15,24 @@ public struct RecordingReplay: Sendable {
     public var hasCar: Bool
 
     public static func load(path: String, axisMap: AxisMap = .xrealOne) throws -> RecordingReplay {
-        struct Row { var t: Double; var g: SIMD3<Double>; var a: SIMD3<Double> }
+        struct Row { var t: Double; var g: SIMD3<Double>; var a: SIMD3<Double>; var temp: Double = 30 }
         var head: [Row] = [], car: [Row] = []
         for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
             let f = line.split(separator: " ")
-            guard f.count == 8, let t = Double(f[1]) else { continue }
+            // 8 fields, or 9 with the glasses' temperature (°C) at the end.
+            guard f.count == 8 || f.count == 9, let t = Double(f[1]) else { continue }
             let v = f[2...].compactMap { Double($0) }
-            guard v.count == 6 else { continue }
-            let row = Row(t: t, g: SIMD3(v[0], v[1], v[2]), a: SIMD3(v[3], v[4], v[5]))
+            guard v.count >= 6 else { continue }
+            let row = Row(t: t, g: SIMD3(v[0], v[1], v[2]), a: SIMD3(v[3], v[4], v[5]), temp: v.count > 6 ? v[6] : 30)
             if f[0] == "h" {
-                head.append(Row(t: t, g: axisMap.gyro * row.g, a: axisMap.accel * row.a))   // → render frame
+                head.append(Row(t: t, g: axisMap.gyro * row.g, a: axisMap.accel * row.a, temp: row.temp))   // → render frame
             } else if f[0] == "c" {
                 car.append(row)                                                            // already render frame
             }
         }
         guard head.count > 100 else { throw NSError(domain: "RecordingReplay", code: 1, userInfo: [NSLocalizedDescriptionKey: "no glasses samples in \(path)"]) }
         let t0 = head[0].t
-        head = head.map { Row(t: $0.t - t0, g: $0.g, a: $0.a) }
+        head = head.map { Row(t: $0.t - t0, g: $0.g, a: $0.a, temp: $0.temp) }
         car = car.filter { $0.t >= t0 }.map { Row(t: $0.t - t0, g: $0.g, a: $0.a) }
 
         func stillestBias(_ rows: [Row], window: Double) -> SIMD3<Double> {
@@ -92,7 +93,7 @@ public struct RecordingReplay: Sendable {
             t += step
         }
         // Sensor events exactly as recorded (glasses events in render frame; the simulator maps them back).
-        var events = head.map { SensorEvent(arrival: $0.t, isCar: false, time: $0.t, gyro: $0.g, accel: $0.a) }
+        var events = head.map { SensorEvent(arrival: $0.t, isCar: false, time: $0.t, gyro: $0.g, accel: $0.a, temperature: $0.temp) }
         events += car.map { SensorEvent(arrival: $0.t, isCar: true, time: $0.t, gyro: $0.g, accel: $0.a) }
         events.sort { $0.arrival < $1.arrival }
         return RecordingReplay(truth: truth, events: events, hasCar: !car.isEmpty)

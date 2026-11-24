@@ -1,7 +1,8 @@
 import Foundation
 
 /// Records both IMU streams (glasses + MacBook) for offline tuning.
-/// Lines: `h <t> gx gy gz ax ay az` (glasses, raw sensor frame) and `c <t> gx gy gz ax ay az` (MacBook, render frame).
+/// Lines: `h <t> gx gy gz ax ay az temp` (glasses, raw sensor frame, temperature °C) and
+/// `c <t> gx gy gz ax ay az` (MacBook, render frame).
 final class MotionRecorder {
     private let queue = DispatchQueue(label: "motion.recorder")
     private var handle: FileHandle?
@@ -27,10 +28,11 @@ final class MotionRecorder {
         }
     }
 
-    func record(_ kind: Character, _ t: Double, _ g: SIMD3<Double>, _ a: SIMD3<Double>) {
+    func record(_ kind: Character, _ t: Double, _ g: SIMD3<Double>, _ a: SIMD3<Double>, temperature: Double? = nil) {
         queue.async {
             guard self.handle != nil else { return }
-            self.buffer += String(format: "%@ %.6f %.6f %.6f %.6f %.5f %.5f %.5f\n", String(kind), t, g.x, g.y, g.z, a.x, a.y, a.z)
+            self.buffer += String(format: "%@ %.6f %.6f %.6f %.6f %.5f %.5f %.5f", String(kind), t, g.x, g.y, g.z, a.x, a.y, a.z)
+                + (temperature.map { String(format: " %.2f", $0) } ?? "") + "\n"
             if self.buffer.utf8.count > 64_000 { self.flushLocked() }
         }
     }

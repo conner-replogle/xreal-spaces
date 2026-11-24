@@ -172,7 +172,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         imu.onSample = { [tracker, recorder] s, t in
             tracker.ingest(s, hostTime: t)
             recorder.record("h", t, SIMD3(Double(s.gyro.x), Double(s.gyro.y), Double(s.gyro.z)),
-                            SIMD3(Double(s.accel.x), Double(s.accel.y), Double(s.accel.z)))
+                            SIMD3(Double(s.accel.x), Double(s.accel.y), Double(s.accel.z)), temperature: Double(s.temperatureC))
         }
         macMotion.onSample = { [tracker, recorder] w, a, t in
             tracker.ingestCar(gyro: w, accel: a, hostTime: t)

@@ -706,3 +706,22 @@ import simd
         PipelineSimulator.debugTrackerTrace = nil
     }
 }
+
+@Suite struct RecordingFormatTests {
+    @Test func readsTemperatureColumnAndOldFormat() throws {
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("rec-\(UUID().uuidString).txt")
+        var lines = ""
+        for i in 0..<300 {
+            let t = Double(i) * 0.001
+            // new format (9 fields) for half, old format (8 fields) for the rest
+            lines += i % 2 == 0 ? String(format: "h %.6f 0 0 0 0 -9.8 0 %.2f\n", t, 35.5) : String(format: "h %.6f 0 0 0 0 -9.8 0\n", t)
+        }
+        try lines.write(to: url, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let rec = try RecordingReplay.load(path: url.path)
+        #expect(rec.events.count == 300)
+        #expect(rec.events[0].temperature == 35.5)
+        #expect(rec.events[1].temperature == 30)
+    }
+}
