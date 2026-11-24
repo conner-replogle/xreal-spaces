@@ -27,15 +27,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         p.glassesDisplay = { [weak self] in self?.glassesTarget() }
         p.glassesWindow = { [weak self] in self?.glassesWindow }
         p.setGuardEnabled = { [weak self] on in self?.cursorGuard.paused = !on }
-        p.rayForPoint = { [weak self] pt, g in
-            guard let self, self.settings.outputMode == .glassesAnchored else { return nil }
-            return self.canvasRay(at: pt, displayBounds: g)
-        }
-        p.pointForRay = { [weak self] ray, g in
-            guard let self, self.settings.outputMode == .glassesAnchored else { return nil }
-            return self.canvasPoint(for: ray, displayBounds: g)
-        }
-        p.hidesSystemCursor = { [weak self] in self?.settings.outputMode != .glassesAnchored }
         return p
     }()
     private var headUpdateTimer: Timer?
@@ -80,53 +71,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     nonisolated(unsafe) private var panGain = 1.0
     nonisolated(unsafe) private var panPxPerDegree = 41.5
     nonisolated(unsafe) private var panMarginDegrees = 6.0
-
-    /// Glasses-anchored 3D mode: re-anchoring controller (main thread) and its snapshot for the render thread.
-    private var anchorCtl = AnchoredSpaceController()
-    nonisolated(unsafe) private var anchorSnapshot = AnchoredSpaceController()
-    nonisolated(unsafe) private var anchorInCar = false
-    /// Canvas camera geometry: focal length in canvas pixels and canvas size (pixels).
-    nonisolated(unsafe) private var canvasFocal = 41.5 * 180 / Double.pi
-    nonisolated(unsafe) private var canvasSize = CGSize(width: 3840, height: 1080)
-
-    /// Camera (relative to the car / room) to render the glasses' canvas with, now.
-    nonisolated func anchoredCamera() -> simd_quatd {
-        let (ctl, inCar) = sourceLock.withLock { (anchorSnapshot, anchorInCar) }
-        if inCar, let since = ctl.attitudeAtAnchor {
-            return ctl.cameraRotation(carRotation: tracker.vehicleRotation(since: since))
-        }
-        return ctl.cameraRotation(carHeading: inCar ? tracker.vehicleHeading : ctl.headingAtAnchor)
-    }
-
-    /// Vertical field of view of the glasses' canvas, degrees.
-    nonisolated var canvasFOV: Double {
-        let (f, size) = sourceLock.withLock { (canvasFocal, canvasSize) }
-        return 2 * atan(Double(size.height) / 2 / f) * 180 / .pi
-    }
-
-    /// View ray (room / car frame) through a point of the glasses canvas (global display coordinates).
-    nonisolated func canvasRay(at p: CGPoint, displayBounds g: CGRect) -> SIMD3<Double> {
-        let (f, size) = sourceLock.withLock { (canvasFocal, canvasSize) }
-        let tx = Double(size.width) / 2 / f, ty = Double(size.height) / 2 / f
-        let nx = Double((p.x - g.midX) / (g.width / 2)), ny = Double((g.midY - p.y) / (g.height / 2))
-        return anchoredCamera().act(simd_normalize(SIMD3(nx * tx, ny * ty, -1)))
-    }
-
-    /// Point of the glasses canvas (global display coordinates) where a ray appears, if on the canvas.
-    nonisolated func canvasPoint(for ray: SIMD3<Double>, displayBounds g: CGRect) -> CGPoint? {
-        let (f, size) = sourceLock.withLock { (canvasFocal, canvasSize) }
-        let tx = Double(size.width) / 2 / f, ty = Double(size.height) / 2 / f
-        let d = anchoredCamera().inverse.act(simd_normalize(ray))
-        guard d.z < -1e-6 else { return nil }
-        let nx = (d.x / -d.z) / tx, ny = (d.y / -d.z) / ty
-        guard abs(nx) <= 1, abs(ny) <= 1 else { return nil }
-        return CGPoint(x: g.midX + CGFloat(nx) * g.width / 2, y: g.midY - CGFloat(ny) * g.height / 2)
-    }
-
-    private func publishAnchor() {
-        let ctl = anchorCtl, inCar = settings.motionMode == .vehicle
-        sourceLock.withLock { anchorSnapshot = ctl; anchorInCar = inCar }
-    }
 
     /// Pixels to slide the picture right (+) inside the canvas; clamped to the margin.
     nonisolated func panPixels() -> Double {
@@ -515,9 +459,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         windowRescuer.start()
         startWatchdog()
-        if settings.outputMode == .glassesAnchored { startAutoRecenter() }
-        startHeadUpdates()
-        spacePointer.start()
+        if settings.outputMode == .glassesAnchored { startAutoRecenter() } else { startHeadUpdates(); spacePointer.start() }
         if settings.outputMode == .macTracked, settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
             statusMessage = "Calibrating: set the glasses down for 3 seconds once"
         }
@@ -655,66 +597,57 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
     }
 
-    // MARK: Glasses-anchored 3D mode (re-anchoring)
-    //
-    // The glasses world-lock one wide canvas; we draw the 3D scene into it from a camera we control. When the
-    // view nears the canvas edge (head turned, or the car turned), the glasses are told to recenter — their
-    // canvas jumps to the head — and our camera is set to the head pose relative to the car/room, so content
-    // stays put. Between recenters the camera undoes the car's rotation (MacBook IMU) in car mode.
+    // MARK: Glasses-anchored recentering (car / travel)
     private func startAutoRecenter() {
         autoRecenterTimer?.invalidate()
-        anchorCtl = AnchoredSpaceController()
-        let g = glassesTarget().map { CGDisplayCopyDisplayMode($0) }
-        let px = CGSize(width: g??.pixelWidth ?? 3840, height: g??.pixelHeight ?? 1080)
-        let focal = settings.canvasPixelsPerDegree * Double(px.width) / 3840 * 180 / .pi
-        sourceLock.withLock { canvasSize = px; canvasFocal = focal }
-        publishAnchor()
-        tracker.recenter()
-        glassesRecenter(reason: "start")
-        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.anchoredTick() }
+        resetPan()
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.autoRecenterTick() }
         }
         RunLoop.main.add(t, forMode: .common)
         autoRecenterTimer = t
     }
 
-    private func anchoredTick() {
-        guard settings.outputMode == .glassesAnchored, glassesWindow != nil else { return }
+    /// Car mode (glasses-anchored): the picture slides inside the canvas as the car turns. Once the slide
+    /// nears the margin, the glasses recenter on the head and the slide is re-based on the head's angle
+    /// relative to the car — so there is no overshoot and no snap during the turn itself.
+    private func autoRecenterTick() {
+        guard settings.outputMode == .glassesAnchored, settings.motionMode == .vehicle, glassesWindow != nil else { return }
         let now = CACurrentMediaTime()
+        guard now - lastGlassesRecenter > 1.0 else { return }
         let (pose, _, age) = tracker.pose(at: now)
         guard age < 0.25 else { return }
+        let headYaw = HeadTracker.yaw(of: pose.orientation)          // relative to car-forward (vehicle mode)
         let f = pose.orientation.act(Frame.forward)
-        let yaw = atan2(-f.x, -f.z), pitch = asin(max(-1, min(1, f.y)))
+        let pitchDeg = asin(max(-1, min(1, f.y))) * 180 / .pi
         let speed = simd_length(pose.angularVelocity) * 180 / .pi
-        let inCar = settings.motionMode == .vehicle
-        // Recenter only when part of a screen you can see would be cut off by the canvas edge.
-        let screens: [AnchoredSpaceController.AngularRect] = space.fade < 0.2 ? [] : space.layout.screens.map { s in
-            AnchoredSpaceController.AngularRect(yaw: -s.yaw, pitch: s.pitch, halfWidth: s.widthDegrees / 2,
-                                                halfHeight: s.heightDegrees(aspect: space.aspect(s)) / 2)
-        }
-        let (focal, size) = sourceLock.withLock { (canvasFocal, canvasSize) }
-        let canvasHalf = (w: atan(Double(size.width) / 2 / focal) * 180 / .pi, h: atan(Double(size.height) / 2 / focal) * 180 / .pi)
-        if anchorCtl.updateContentAware(now: now, carHeading: inCar ? tracker.vehicleHeading : anchorCtl.headingAtAnchor,
-                                        headYaw: yaw, headPitch: pitch, headSpeed: speed,
-                                        screens: screens, viewHalf: (23, 14.5), canvasHalf: canvasHalf) {
-            glassesRecenter(reason: String(format: "screen cut off; view %.0f°/%.0f°", yaw * 180 / .pi, pitch * 180 / .pi))
-        }
+        let p = sourceLock.withLock { pan }
+        let slideDeg = p.offset(carHeading: tracker.vehicleHeading) * 180 / .pi * settings.carCompensationStrength
+        let margin = settings.carSlideMarginDegrees
+        // Re-anchor only when the slide uses most of the margin AND the head is looking straight ahead —
+        // level (the glasses recenter on pitch too) and near car-forward — and has been steady for 0.5 s.
+        let headReady = abs(headYaw * 180 / .pi) < 0.6 * margin && abs(pitchDeg) < 6 && speed < 8
+        if !headReady { steadySince = nil; return }
+        if steadySince == nil { steadySince = now }
+        guard abs(slideDeg) > 0.7 * margin, now - steadySince! >= 0.5 else { return }
+        steadySince = nil
+        glassesRecenter(reason: String(format: "slide %.1f°, head yaw %.1f° pitch %.1f°", slideDeg, headYaw * 180 / .pi, pitchDeg), headYaw: headYaw)
     }
 
-    /// Recenter the glasses' canvas on the head; when they confirm, point our camera where the head is.
-    private func glassesRecenter(reason: String) {
+    private func resetPan() {
+        sourceLock.withLock { pan.glassesRecentered(carHeading: tracker.vehicleHeading, headYawRelativeToCar: 0) }
+    }
+
+    /// Re-anchors the glasses' canvas at the current head direction and re-bases the slide to match.
+    private func glassesRecenter(reason: String, headYaw: Double) {
         lastGlassesRecenter = CACurrentMediaTime()
+        let car = tracker.vehicleHeading
         control.recenterGlasses { [weak self] r in
+            Log.info("control", "recenter (\(reason)): \(r)")
+            // Apply the new slide when the glasses confirm (they re-anchor on receipt).
             DispatchQueue.main.async {
                 guard let self else { return }
-                let pose = self.tracker.pose(at: CACurrentMediaTime()).pose
-                let f = pose.orientation.act(Frame.forward)
-                let inCar = self.settings.motionMode == .vehicle
-                self.anchorCtl.anchored(headYaw: atan2(-f.x, -f.z), headPitch: asin(max(-1, min(1, f.y))),
-                                        carHeading: inCar ? self.tracker.vehicleHeading : 0,
-                                        carAttitude: inCar ? self.tracker.vehicleAttitude : nil)
-                self.publishAnchor()
-                Log.info("control", "recenter (\(reason)): \(r)")
+                self.sourceLock.withLock { self.pan.glassesRecentered(carHeading: car, headYawRelativeToCar: headYaw) }
             }
         }
     }
@@ -724,18 +657,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             let v = try SpaceView(frame: frame, device: device)
             v.source = self
             v.diagonalFOV = settings.diagonalFOV
-            let anchoredMode = settings.outputMode == .glassesAnchored
-            v.sceneProvider = { [space, weak self] _ in
-                var scene = space.scene()
-                if anchoredMode, let self {
-                    // Render into the glasses' world-locked canvas from our controlled camera. The system
-                    // cursor is part of that canvas (anchored by the glasses), so no 3D pointer dot is drawn.
-                    scene.cameraView = Projection.view(orientation: self.anchoredCamera())
-                    scene.cameraFOV = self.canvasFOV
-                    scene.cursor = nil
-                }
-                return scene
+            v.sceneProvider = { [space] _ in space.scene() }
+            v.flat = settings.outputMode == .glassesAnchored
+            v.flatInsetProvider = { [weak self] canvasWidthPx in
+                guard let self else { return 0 }
+                let (active, margin, ppd) = self.sourceLock.withLock { (self.panActive, self.panMarginDegrees, self.panPxPerDegree) }
+                return active ? min(0.3, margin * ppd / canvasWidthPx) : 0
             }
+            v.flatPanProvider = { [weak self] in self?.panPixels() ?? 0 }
             v.poseProvider = { [tracker, weak self] target in
                 let extra = self?.sourceLock.withLock { self?.predictionOffset ?? 0.02 } ?? 0.02
                 return tracker.pose(at: target + extra).predicted
@@ -785,7 +714,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 guard let self else { return }
                 if let p = self.preview, p.isUsingSimulatedHead {
                     self.space.update(head: p.headPose)
-                } else if self.glassesWindow != nil {
+                } else if self.glassesWindow != nil, self.settings.outputMode == .macTracked {
                     self.space.update(head: self.tracker.pose(at: CACurrentMediaTime()).pose.orientation)
                 }
             }
@@ -826,7 +755,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     @objc private func recenter() {
         tracker.recenter()      // defines car-forward = where you look now
         if settings.outputMode == .glassesAnchored, glassesWindow != nil {
-            glassesRecenter(reason: "manual")
+            glassesRecenter(reason: "manual", headYaw: 0)
         }
         Log.info("app", "recenter")
     }
@@ -937,8 +866,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     /// Levels the screens to the current head pose (hold your head level, look straight ahead).
     @objc func levelNow() {
         if settings.outputMode == .glassesAnchored, glassesWindow != nil {
-            tracker.recenter()
-            glassesRecenter(reason: "level")       // the glasses re-level their own canvas
+            glassesRecenter(reason: "level", headYaw: 0)       // the glasses re-level their own canvas
             flashTitle(" level")
             return
         }
@@ -1014,7 +942,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             if !macMotion.start() { Log.info("motion", "MacBook motion sensors unavailable") }
             tracker.setFollow(timeConstant: settings.vehicleDriftSeconds > 0 ? settings.vehicleDriftSeconds : nil)
         }
-        publishAnchor()
+        resetPan()
         publishSourceSnapshot()
         Log.info("motion", "mode \(settings.motionMode.rawValue)")
     }

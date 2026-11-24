@@ -17,13 +17,6 @@ final class SpacePointer {
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
     var setGuardEnabled: (Bool) -> Void = { _ in }
-    /// Optional exact mapping between glasses-display points and view rays (glasses-anchored canvas);
-    /// without it, a linear yaw/pitch mapping is used.
-    var rayForPoint: ((CGPoint, CGRect) -> SIMD3<Double>?)?
-    var pointForRay: ((SIMD3<Double>, CGRect) -> CGPoint?)?
-    /// Hide the system cursor while in the space (Mac-tracked mode, where it would be head-locked). In the
-    /// glasses-anchored mode the cursor is part of the anchored canvas and stays visible.
-    var hidesSystemCursor: () -> Bool = { true }
 
     private(set) var active = false
     private var monitors: [Any] = []
@@ -107,11 +100,11 @@ final class SpacePointer {
         win.ignoresMouseEvents = false
         let g = CGDisplayBounds(gid)
         let (yaw, pitch) = SpaceGeometry.angles(of: ray)
-        var p = CGPoint(x: g.midX + CGFloat(yaw / Self.yawRange) * g.width, y: g.midY - CGFloat(pitch / Self.pitchRange) * g.height)
-        if let map = pointForRay { p = map(ray, g) ?? p }
-        CGWarpMouseCursorPosition(CGPoint(x: min(max(p.x, g.minX + 2), g.maxX - 2), y: min(max(p.y, g.minY + 2), g.maxY - 2)))
+        let x = g.midX + CGFloat(yaw / Self.yawRange) * g.width
+        let y = g.midY - CGFloat(pitch / Self.pitchRange) * g.height
+        CGWarpMouseCursorPosition(CGPoint(x: min(max(x, g.minX + 2), g.maxX - 2), y: min(max(y, g.minY + 2), g.maxY - 2)))
         CGAssociateMouseAndMouseCursorPosition(1)
-        if hidesSystemCursor(), !cursorHidden { CursorVisibility.hide(); cursorHidden = true }
+        if !cursorHidden { CursorVisibility.hide(); cursorHidden = true }
         space.pointer(ray: ray)
         Log.info("pointer", String(format: "entered the space at yaw %.1f° pitch %.1f°", yaw, pitch))
     }
@@ -122,8 +115,7 @@ final class SpacePointer {
         guard g.contains(p) else { exitSpace(to: nil); return }      // left the glasses display some other way
         let yaw = Double((p.x - g.midX) / g.width) * Self.yawRange
         let pitch = Double((g.midY - p.y) / g.height) * Self.pitchRange
-        let ray = rayForPoint?(p, g) ?? SpaceGeometry.ray(yaw: yaw, pitch: pitch)
-        let hit = space.pointer(ray: ray)
+        let hit = space.pointer(ray: SpaceGeometry.ray(yaw: yaw, pitch: pitch))
         if case let .content(id, uv) = hit, !space.isDragging,
            let s = space.layout.screens.first(where: { $0.id == id }) {
             exitSpace(to: (s, uv))
