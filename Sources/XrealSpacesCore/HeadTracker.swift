@@ -376,6 +376,18 @@ public final class HeadTracker: @unchecked Sendable {
     /// Learned gyro bias change per °C (render frame, rad/s/°C), for saving between sessions.
     public var temperatureSlope: SIMD3<Double> { lock.withLock { eskf.biasPerDegree } }
 
+    /// Forgets the gyro calibration (bias and temperature slope); it is re-learned at the next rest.
+    public func clearGyroCalibration() {
+        lock.withLock {
+            biasEstimator = GyroBiasEstimator()
+            applyTuningLocked(tuning)
+            let cfg = eskf.config
+            eskf = OrientationESKF(config: cfg)
+            filter.reset()
+            needsRecenter = true
+        }
+    }
+
     /// Starts from a previously saved bias so tracking is calibrated even if the glasses are worn at once.
     public func seedGyroBias(_ b: SIMD3<Double>, perDegree: SIMD3<Double>? = nil) {
         lock.withLock { biasEstimator.seed(b); eskf.seedBias(b, perDegree: perDegree) }

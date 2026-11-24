@@ -22,6 +22,9 @@ struct Settings: Codable, Equatable {
     var savedGyroBias: [Double]? = nil
     /// Learned bias change per °C (rad/s/°C) — warm-up drift compensation carried across sessions.
     var savedBiasPerDegree: [Double]? = nil
+    /// Which estimator produced the saved calibration (2 = Kalman filter with rest detection). Older
+    /// calibrations could include head motion, so they are discarded.
+    var calibrationVersion: Int? = nil
     /// Glasses-anchored car mode: how far the picture may slide inside the canvas before the glasses
     /// recenter (degrees), the slide scale (1 = exact) and the canvas' pixels per degree at its centre.
     var carSlideMarginDegrees = 6.0

@@ -20,6 +20,7 @@ protocol SettingsActions: AnyObject {
     func setLevel(pitch: Double, roll: Double)
     func levelFromCurrentPose()
     func resetCurrentLayout()
+    func recalibrateGyro()
 }
 
 @MainActor
@@ -153,7 +154,12 @@ struct SettingsView: View {
                 Text("Screens look tilted? Hold your head level, look straight ahead and press Level Now (or ⌃⌥L while wearing the glasses). Fine-tune with the sliders.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            LabeledContent("Gyro calibration", value: m.calibration)
+            LabeledContent("Gyro calibration") {
+                HStack {
+                    Text(m.calibration)
+                    Button("Recalibrate") { m.actions?.recalibrateGyro(); m.refresh() }
+                }
+            }
             Text("Calibration happens automatically whenever the glasses rest still for 3 seconds; it is saved and reused.")
                 .font(.caption).foregroundStyle(.secondary)
             Toggle("Steady screens (extra smoothing; adds a little lag)",

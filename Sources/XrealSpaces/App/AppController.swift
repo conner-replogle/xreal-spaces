@@ -133,6 +133,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         // Start from the last saved gyro calibration so tracking does not drift even if the glasses are
         // put on immediately; keep it up to date whenever they rest still.
+        if settings.savedGyroBias != nil, (settings.calibrationVersion ?? 0) < 2 {
+            Log.info("tracking", "discarding gyro calibration from the old estimator (may include head motion)")
+            settings.savedGyroBias = nil
+            settings.savedBiasPerDegree = nil
+            settings.save()
+        }
         if let b = settings.savedGyroBias, b.count == 3 {
             let k = settings.savedBiasPerDegree.flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
             tracker.seedGyroBias(SIMD3(b[0], b[1], b[2]), perDegree: k)
@@ -883,6 +889,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let slopeChanged = kv != (settings.savedBiasPerDegree ?? [0, 0, 0]) && simd_length(k) > 0
         if let old = settings.savedGyroBias, old.count == 3, zip(old, v).allSatisfy({ abs($0 - $1) < 0.0002 }), !slopeChanged { return }
         settings.savedGyroBias = v
+        settings.calibrationVersion = 2
         if simd_length(k) > 0 { settings.savedBiasPerDegree = kv }
         settings.save()
         Log.info("tracking", String(format: "saved gyro calibration %.3f %.3f %.3f °/s", b.x * 57.3, b.y * 57.3, b.z * 57.3))
@@ -1208,5 +1215,14 @@ extension AppController: SettingsActions {
     func showVirtualGlasses() { showPreview() }
     func levelFromCurrentPose() { levelNow() }
     func resetCurrentLayout() { resetLayout() }
+
+    func recalibrateGyro() {
+        settings.savedGyroBias = nil
+        settings.savedBiasPerDegree = nil
+        settings.save()
+        tracker.clearGyroCalibration()
+        statusMessage = "Calibrating: set the glasses down for 3 seconds once"
+        Log.info("tracking", "gyro calibration cleared — waiting for a rest")
+    }
     func openLog() { openLogFile() }
 }
