@@ -192,6 +192,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             tracker.ingestCar(gyro: w, accel: a, hostTime: t)
             recorder.record("c", t, w, a)
         }
+        if let i = args.firstIndex(of: "--output-mode"), i + 1 < args.count, let m = OutputMode(rawValue: args[i + 1]) {
+            settings.outputMode = m
+            settings.save()
+        }
         if let i = args.firstIndex(of: "--motion"), i + 1 < args.count, let m = MotionMode(rawValue: args[i + 1]) {
             settings.motionMode = m
             settings.save()
@@ -419,7 +423,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         unmirrorAttempts = 0
         // Note: the `screen:` initializer treats contentRect as screen-relative, so place it explicitly below.
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: screen.frame.size), styleMask: [.borderless], backing: .buffered, defer: false)
-        window.level = .screenSaver
+        // Experiment switches for the compositor bypass ("direct to display"): --glasses-level normal|floating
+        if let i = args.firstIndex(of: "--glasses-level"), i + 1 < args.count {
+            window.level = ["normal": .normal, "floating": .floating, "status": .statusBar][args[i + 1]] ?? .screenSaver
+        } else {
+            window.level = .screenSaver
+        }
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         window.backgroundColor = .black
         window.isOpaque = true
@@ -432,6 +441,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         window.contentView = view
         window.setFrame(screen.frame, display: true)
         window.orderFrontRegardless()
+        if args.contains("--glasses-fullscreen-mode") {
+            // AppKit's dedicated full-screen view mode (may allow macOS to skip compositing).
+            view.enterFullScreenMode(screen, withOptions: [.fullScreenModeAllScreens: false, .fullScreenModeApplicationPresentationOptions: 0])
+        }
         glassesWindow = window
         Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame) after \(startAttempts) steps")
         DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: id)
@@ -655,6 +668,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             v.poseProvider = { [tracker, weak self] target in
                 let extra = self?.sourceLock.withLock { self?.predictionOffset ?? 0.02 } ?? 0.02
                 return tracker.pose(at: target + extra).predicted
+            }
+            if let i = args.firstIndex(of: "--latch-lead"), i + 1 < args.count, let ms = Double(args[i + 1]) {
+                v.poseLeadTime = ms / 1000      // experiment: how long before the target the pose is read
+            }
+            v.onPresentStats = { mean, mx, late in
+                Log.info("render", String(format: "present delay vs target: mean %.2f ms, max %.2f ms, late frames %d", mean, mx, late))
             }
             v.onFrameStats = { [weak self] fps, cpu in
                 let s = String(format: "%.0f fps, %.2f ms CPU", fps, cpu)

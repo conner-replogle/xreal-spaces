@@ -74,6 +74,14 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         return g.withUnsafeBytes { raw in device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, g.count) } }
     }()
 
+    /// Measured delay between the frame's target time and when it was actually presented (s), averaged.
+    private let presentLock = NSLock()
+    private var presentDelaySum = 0.0, presentDelayCount = 0, presentDelayMax = 0.0
+    private var lateFrames = 0
+    private var gpuSum = 0.0, gpuMax = 0.0, gpuCount = 0, blitFrames = 0
+    /// Called (main thread) every 5 s with (mean present delay, max, late-frame count).
+    var onPresentStats: ((_ meanMs: Double, _ maxMs: Double, _ late: Int) -> Void)?
+
     private var frameCounter = 0
     private var statsStart = CACurrentMediaTime()
     private var cpuAccum = 0.0
@@ -311,9 +319,28 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         }
         enc.endEncoding()
         let sem = inflight
-        cmd.addCompletedHandler { _ in
+        let blitted = !held.isEmpty
+        cmd.addCompletedHandler { [weak self] cb in
             _ = held   // keep captured textures alive until the GPU is done
             sem.signal()
+            let gpu = cb.gpuEndTime - cb.gpuStartTime
+            if let self, gpu > 0 {
+                self.presentLock.withLock {
+                    self.gpuSum += gpu; self.gpuCount += 1; self.gpuMax = max(self.gpuMax, gpu)
+                    if blitted { self.blitFrames += 1 }
+                }
+            }
+        }
+        // Measure when the frame really reached the display (macOS may add a compositor frame).
+        let target = targetTime
+        drawable.addPresentedHandler { [weak self] d in
+            guard let self, d.presentedTime > 0 else { return }
+            let delay = d.presentedTime - target
+            self.presentLock.withLock {
+                self.presentDelaySum += delay; self.presentDelayCount += 1
+                self.presentDelayMax = max(self.presentDelayMax, delay)
+                if delay > 0.004 { self.lateFrames += 1 }
+            }
         }
         cmd.present(drawable)
         cmd.commit()
@@ -324,6 +351,15 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         if now - statsStart >= 5 {
             let fps = Double(frameCounter) / (now - statsStart), cpu = cpuAccum / Double(frameCounter) * 1000
             DispatchQueue.main.async { [weak self] in self?.onFrameStats?(fps, cpu) }
+            let (mean, mx, late, gMean, gMax, blits) = presentLock.withLock { () -> (Double, Double, Int, Double, Double, Int) in
+                defer { presentDelaySum = 0; presentDelayCount = 0; presentDelayMax = 0; lateFrames = 0; gpuSum = 0; gpuMax = 0; gpuCount = 0; blitFrames = 0 }
+                return (presentDelayCount > 0 ? presentDelaySum / Double(presentDelayCount) : 0, presentDelayMax, lateFrames,
+                        gpuCount > 0 ? gpuSum / Double(gpuCount) : 0, gpuMax, blitFrames)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onPresentStats?(mean * 1000, mx * 1000, late)
+                Log.info("render", String(format: "GPU per frame: mean %.2f ms, max %.2f ms; frames with texture updates: %d", gMean * 1000, gMax * 1000, blits))
+            }
             frameCounter = 0; cpuAccum = 0; statsStart = now
         }
     }

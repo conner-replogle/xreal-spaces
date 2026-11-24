@@ -21,8 +21,9 @@ public struct SensorModel: Sendable {
     /// Gyro bias change per °C (rad/s per °C, random direction per axis).
     public var biasPerDegree: Double = 0
 
-    /// XREAL 1S over its USB-ethernet stream (measured: 1 kHz, ~0.2–0.5 ms arrival jitter).
-    public static let xreal1S = SensorModel(rateHz: 1000, gyroNoiseDensity: 0.008 * .pi / 180, accelNoiseDensity: 0.0015,
+    /// XREAL 1S over its USB-ethernet stream (measured: 1 kHz, ~0.2–0.5 ms arrival jitter; at rest the
+    /// gyro spread is 0.125 °/s RMS over 3 axes at 1 kHz → ≈0.0032 °/s/√Hz per axis).
+    public static let xreal1S = SensorModel(rateHz: 1000, gyroNoiseDensity: 0.0032 * .pi / 180, accelNoiseDensity: 0.0015,
                                             gyroBiasMax: 0.3 * .pi / 180, gyroQuantum: 0, transportDelay: 0.001, transportJitter: 0.0005)
     /// The 1S with the effects a long session brings: warm-up from 30 to 42 °C (bias moves ~0.012 °/s per °C,
     /// typical for consumer MEMS gyros) and 0.5% scale error. Assumptions — refine once measured.
