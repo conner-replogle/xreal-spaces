@@ -27,23 +27,25 @@ windows not restored, reconnect failures. Our cursor guard, window rescue, drift
 
 - [x] Scripted scenarios (stationary, desk, car, car+looking), sensor models, real HeadTracker, 120 Hz
       pipeline with late latching / prediction / display latency; jitter/swim/drift metrics; regression tests.
-- [ ] Replay real recordings (desk, car drives) against an offline "truth" estimate.
-- [ ] Visual simulator: watch what the glasses would show (screens vs a room-locked grid) for any setting.
+- [x] Replay real recordings (desk, car drives) against an offline "truth" estimate (+ real-data regression tests).
+- [x] Visual simulator: Virtual Glasses viewer (stabilised camera, room grid = truth, Error ×5).
 - [ ] Realistic display model: panel refresh, scan-out, dropped frames, glasses processing delay.
 - [ ] Calibrate the display-latency model from the user's ⌃⌥←/→ setting.
 
 ## Phase 2 — Core polish
 
-- Settings window (instead of menu sprawl); first-run setup (permissions, calibration, latency).
-- Reconnect / sleep / wake robustness; lid-closed use; pause when the glasses are taken off.
+- [x] Settings window (SwiftUI): display/layouts, tracking, interaction, glasses brightness, permissions.
+- [ ] First-run setup walkthrough (permissions, calibration, latency).
+- [ ] Split AppController (glasses session / safety / menu) — it is ~1,100 lines.
+- [ ] Reconnect / sleep / wake robustness; lid-closed use; pause when the glasses are taken off.
 
 ## Phase 3 — Productivity features (user priority: all of these)
 
-1. **Space cursor + grab handles**: pushing the pointer past a screen's outer edge moves it into the
+1. [x] **Space cursor + grab handles** (viewer: done and testable; glasses: built, needs hardware test): pushing the pointer past a screen's outer edge moves it into the
    3D space (drawn by us on the glasses display); handles around each screen move/resize it; moving
    back onto a screen hands the pointer to macOS.
-2. **Layouts & presets**: 1–6 screens; Dual / Triple / Code (portrait-landscape-portrait) / Ultrawide;
+2. [x] **Layouts & presets**: 1–6 screens; Dual / Triple / Code (portrait-landscape-portrait) / Ultrawide;
    saved named layouts; per-screen resolution, size and distance.
-3. **Place screens by hand** (drag, resize, tilt) — built on the space cursor.
-4. **Look-to-focus**: pointer and keyboard focus jump to the screen you look at.
-5. **See-through when looking down**: screens fade when you look at the keyboard/phone.
+3. [x] **Place screens by hand** (move, resize, scroll = distance; tilt not yet).
+4. [x] **Look-to-focus** (needs hardware test): pointer and keyboard focus jump to the screen you look at.
+5. [x] **See-through when looking down** (needs hardware test): screens fade when you look at the keyboard/phone.
