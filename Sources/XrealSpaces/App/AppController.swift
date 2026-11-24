@@ -37,6 +37,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var hotKey: HotKey?
     private var stopHotKey: HotKey?
     private var latencyDownKey: HotKey?
+    private var levelKey: HotKey?
     private var latencyUpKey: HotKey?
     private var biasSaveTimer: Timer?
     private var titleResetWork: DispatchWorkItem?
@@ -117,6 +118,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         hotKey = HotKey(keyCode: UInt32(kVK_ANSI_R), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.recenter() }
         }
+        // ⌃⌥L = level the screens (hold your head level and look straight ahead).
+        levelKey = HotKey(keyCode: UInt32(kVK_ANSI_L), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+            MainActor.assumeIsolated { self?.levelNow() }
+        }
+        tracker.setLevel(pitch: settings.levelPitch, roll: settings.levelRoll)
         // ⌃⌥← / ⌃⌥→ = latency compensation −/+ 2 ms (tune while wearing the glasses).
         latencyDownKey = HotKey(keyCode: UInt32(kVK_LeftArrow), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.nudgeLatency(-2) }
@@ -820,6 +826,36 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
+    /// Levels the screens to the current head pose (hold your head level, look straight ahead).
+    @objc func levelNow() {
+        if settings.outputMode == .glassesAnchored, glassesWindow != nil {
+            glassesRecenter(reason: "level", headYaw: 0)       // the glasses re-level their own canvas
+            flashTitle(" level")
+            return
+        }
+        guard let c = tracker.levelCorrectionForCurrentPose() else { flashTitle(" no tracking"); return }
+        setLevel(pitch: c.pitch, roll: c.roll)
+        tracker.recenter()
+        Log.info("tracking", String(format: "leveled: pitch %+.1f° roll %+.1f°", c.pitch, c.roll))
+        flashTitle(String(format: " level %+.1f° / %+.1f°", c.pitch, c.roll))
+    }
+
+    func setLevel(pitch: Double, roll: Double) {
+        settings.levelPitch = pitch
+        settings.levelRoll = roll
+        settings.save()
+        tracker.setLevel(pitch: pitch, roll: roll)
+    }
+
+    /// Shows a short message next to the menu bar icon (visible in the glasses on the MacBook screen).
+    private func flashTitle(_ text: String) {
+        statusItem.button?.title = text
+        titleResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.statusItem.button?.title = "" }
+        titleResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
     private func saveGyroCalibration() {
         guard let b = tracker.gyroBiasMeasuredThisSession else { return }
         let v = [b.x, b.y, b.z]
@@ -922,6 +958,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         menu.addItem(item(glassesWindow == nil && !glassesSession ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
         let rc = item("Recenter  (⌃⌥R)", #selector(recenter))
         menu.addItem(rc)
+        menu.addItem(item("Level Screens  (⌃⌥L — head level, look straight)", #selector(levelNow)))
         let car = item("Car Mode", #selector(toggleCarMode))
         car.state = settings.motionMode == .vehicle ? .on : .off
         menu.addItem(car)
@@ -1148,5 +1185,6 @@ extension AppController: SettingsActions {
     }
 
     func showVirtualGlasses() { showPreview() }
+    func levelFromCurrentPose() { levelNow() }
     func openLog() { openLogFile() }
 }

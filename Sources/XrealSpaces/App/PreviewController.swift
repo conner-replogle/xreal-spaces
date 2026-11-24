@@ -387,6 +387,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         lines.append(String(format: "HEAD  yaw %+6.1f°  pitch %+5.1f°   (%@)", gaze.yaw, gaze.pitch, headPopup.titleOfSelectedItem ?? ""))
         if let s = settings {
             lines.append("MODE  \(s.outputMode == .macTracked ? "Mac-tracked 3D" : "glasses-anchored")  ·  motion \(s.motionMode.rawValue)  ·  latency \(Int(s.extraPrediction * 1000)) ms")
+            lines.append(String(format: "      level  pitch %+.1f°  roll %+.1f°", s.levelPitch, s.levelRoll))
             lines.append("      look-to-focus \(s.lookToFocus ? "on" : "off")  ·  see-through \(s.seeThrough ? "on" : "off")\(space.isFadedOut ? "  [faded: looking down]" : "")")
         }
         let st = tracker.currentStats

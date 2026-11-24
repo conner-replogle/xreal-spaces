@@ -725,3 +725,23 @@ import simd
         #expect(rec.events[1].temperature == 30)
     }
 }
+
+@Suite struct LevelTests {
+    /// Glasses whose sensor is mounted 6° pitched and 3° rolled relative to the displays: after "Level now"
+    /// with the head level, the rendered view is level.
+    @Test func levelNowRemovesMountingTilt() {
+        let t = HeadTracker(axisMap: .identity)
+        let mounting = HeadTracker.levelRotation(pitch: 6, roll: 3)
+        let g = SIMD3<Double>(0, 9.80665, 0)
+        let fBody = mounting.inverse.act(g)                   // sensor tilted by the mounting
+        var ts: UInt64 = 1_000_000
+        for _ in 0..<3000 { ts += 1_000_000; t.ingest(ImuSample(timestampNs: ts, gyro: .zero, accel: SIMD3<Float>(fBody)), hostTime: Double(ts) * 1e-9) }
+        let c = t.levelCorrectionForCurrentPose()!
+        t.setLevel(pitch: c.pitch, roll: c.roll)
+        for _ in 0..<10 { ts += 1_000_000; t.ingest(ImuSample(timestampNs: ts, gyro: .zero, accel: SIMD3<Float>(fBody)), hostTime: Double(ts) * 1e-9) }
+        let q = t.pose(at: Double(ts) * 1e-9).pose.orientation
+        let fwd = q.act(SIMD3(0, 0, -1)), up = q.act(SIMD3(0, 1, 0))
+        #expect(abs(fwd.y) < 0.002, "pitch residual \(asin(fwd.y) * 57.3)°")
+        #expect(abs(up.x) < 0.002, "roll residual \(asin(up.x) * 57.3)°")
+    }
+}

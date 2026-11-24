@@ -113,6 +113,9 @@ public final class HeadTracker: @unchecked Sendable {
     private var predictionRate = SIMD3<Double>.zero
     private var predictionAccel = SIMD3<Double>.zero
     private var tuning = TrackerTuning()
+    /// Display-vs-sensor mounting correction (pitch/roll), applied in the head frame: the displays may sit
+    /// at a slight angle to the IMU, or the glasses may sit tilted on the face.
+    private var displayMount = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
     private var current = HeadPose.identity
     private var stats = Stats()
     private var rateWindowStart: Double = 0
@@ -197,6 +200,8 @@ public final class HeadTracker: @unchecked Sendable {
                 smoother?.reset()
             }
 
+            base = simd_normalize(base * displayMount)
+            rate = displayMount.inverse.act(rate)
             let headYaw = Self.yaw(of: base)
             if needsRecenter && initialized {
                 referenceYaw = headYaw
@@ -257,6 +262,35 @@ public final class HeadTracker: @unchecked Sendable {
 
     public func setCarRotationCutoff(hz: Double) {
         lock.withLock { carCutoffHz = hz <= 0 ? 0 : max(0.2, hz); tuning.carCutoffHz = carCutoffHz }
+    }
+
+    /// Sets the level correction (degrees): pitch positive = view tilts up, roll positive = view rolls left.
+    public func setLevel(pitch: Double, roll: Double) {
+        lock.withLock { displayMount = Self.levelRotation(pitch: pitch, roll: roll) }
+    }
+
+    public static func levelRotation(pitch: Double, roll: Double) -> simd_quatd {
+        simd_quatd(angle: pitch * .pi / 180, axis: SIMD3(1, 0, 0)) * simd_quatd(angle: roll * .pi / 180, axis: SIMD3(0, 0, 1))
+    }
+
+    /// "Level now": assuming the wearer holds their head level and looks straight ahead, returns the
+    /// pitch/roll correction (degrees) that makes the current view level. Apply it with `setLevel`.
+    public func levelCorrectionForCurrentPose() -> (pitch: Double, roll: Double)? {
+        lock.withLock {
+            guard filter.isInitialized || eskf.isInitialized else { return nil }
+            // Current orientation without any correction (world, or relative to the car).
+            let raw = simd_normalize(current.orientation * displayMount.inverse)
+            let yawOnly = Self.yawOnly(raw)
+            let tilt = simd_normalize(yawOnly.inverse * raw)        // pitch/roll part
+            let fix = tilt.inverse                                   // raw × fix = level
+            // Express as pitch (about x) then roll (about z).
+            let f = fix.act(SIMD3<Double>(0, 0, -1)), u = fix.act(SIMD3<Double>(0, 1, 0))
+            let pitch = asin(max(-1, min(1, f.y))) * 180 / .pi
+            let pitchQ = simd_quatd(angle: pitch * .pi / 180, axis: SIMD3(1, 0, 0))
+            let uLocal = pitchQ.inverse.act(u)
+            let roll = atan2(-uLocal.x, uLocal.y) * 180 / .pi
+            return (pitch, roll)
+        }
     }
 
     /// Vehicle mode: render the head relative to the MacBook (all axes) when its data is fresh.
