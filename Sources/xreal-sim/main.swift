@@ -4,7 +4,8 @@ import XrealSpacesCore
 // xreal-sim — measures how steady the anchored screens are for simulated motion.
 //
 //   swift run -c release xreal-sim [--scenario stationary|desk|car|carLooking|all] [--duration 60]
-//        [--latency 20[,30]] [--pred 0,10,20,30] [--car] [--ideal] [--kp 0.1] [--ca] [--rate-tau 6]
+//        [--latency 20[,30]] [--pred 0,10,20,30] [--car] [--ideal] [--kp 0.1] [--ca|--cv] [--rate-tau 6]
+//        [--replay recording.txt] [--no-rest] [--car-lp Hz] [--rel-bias s] [--follow s] [--bias-gate °/s] [--bias-tau s]
 //        [--seed 1] [--csv out.csv]
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -30,13 +31,38 @@ var base = PipelineConfig()
 if let kp = value("--kp").flatMap(Double.init) { base.tuning.gravityGain = kp }
 if let tau = value("--rate-tau").flatMap(Double.init) { base.tuning.rateTau = tau / 1000 }
 if let tau = value("--accel-tau").flatMap(Double.init) { base.tuning.accelTau = tau / 1000 }
-base.tuning.predictAcceleration = flag("--ca")
+if flag("--ca") { base.tuning.predictAcceleration = true }
+if flag("--cv") { base.tuning.predictAcceleration = false }
 if let v = value("--car-lp").flatMap(Double.init) { base.tuning.carCutoffHz = v }
 if let v = value("--rel-bias").flatMap(Double.init) { base.tuning.relativeBiasTau = v }
 if let v = value("--follow").flatMap(Double.init) { base.tuning.vehicleFollowSeconds = v }
 if let v = value("--bias-gate").flatMap(Double.init) { base.tuning.biasStillThreshold = v * .pi / 180 }
 if let v = value("--bias-tau").flatMap(Double.init) { base.tuning.biasTau = v }
 if flag("--ideal") { base.glasses = .ideal; base.laptop = .ideal; base.laptop.rateHz = 400 }
+
+// Replay a real recording: xreal-sim --replay path [--car] [--latency …] [--pred …]
+if let path = value("--replay") {
+    do {
+        let rec = try RecordingReplay.load(path: path)
+        print(String(format: "replay %@: %.1f s, %d sensor events%@ — jitter/swim only (truth is reconstructed offline)",
+                     (path as NSString).lastPathComponent, rec.duration, rec.events.count, rec.hasCar ? ", with MacBook data" : ""))
+        print("tuning: \(base.tuning)")
+        for lat in latencies {
+            for p in preds {
+                var c = base
+                c.displayLatency = lat / 1000
+                c.predictionOffset = p / 1000
+                c.vehicleMode = flag("--car") && rec.hasCar
+                let (m, _) = PipelineSimulator.run(truth: rec.truth, config: c, recorded: rec.events, slowWindow: 1, settle: 2)
+                print(String(format: "latency %2.0f ms, pred %2.0f ms: jitter %5.2f px rms (p95 %5.2f) | swim %5.2f px rms (p95 %5.2f)",
+                             lat, p, m.jitterRMS, m.jitterP95, m.swimRMS, m.swimP95))
+            }
+        }
+    } catch {
+        print("replay failed: \(error.localizedDescription)")
+    }
+    exit(0)
+}
 
 print("tuning: \(base.tuning)\(flag("--ideal") ? "  [ideal sensors]" : "")   (1S: ≈\(Int(PipelineSimulator.pixelsPerDegree)) px per degree)")
 for kind in scenarios {

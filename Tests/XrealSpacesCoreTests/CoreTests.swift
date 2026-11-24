@@ -493,3 +493,23 @@ import simd
         #expect(car.jitterRMS < world.jitterRMS / 2 && car.swimRMS < world.swimRMS / 2)
     }
 }
+
+/// Replays of real 1S recordings kept in Fixtures/recordings.
+@Suite struct ReplayRegressionTests {
+    static let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("Fixtures/recordings")
+
+    @Test func deskLookAroundReplay() throws {
+        let rec = try RecordingReplay.load(path: Self.fixtures.appendingPathComponent("desk-lookaround-14s.txt").path)
+        let m = PipelineSimulator.run(truth: rec.truth, config: PipelineConfig(), recorded: rec.events, slowWindow: 1, settle: 2).metrics
+        print("REPLAY desk look-around: \(m)")
+        #expect(m.jitterRMS < 4.0 && m.swimRMS < 4.0)
+    }
+
+    @Test func holdingStillReplay() throws {
+        let rec = try RecordingReplay.load(path: Self.fixtures.appendingPathComponent("holding-still-10s.txt").path)
+        let m = PipelineSimulator.run(truth: rec.truth, config: PipelineConfig(), recorded: rec.events, slowWindow: 1, settle: 2).metrics
+        print("REPLAY holding still: \(m)")
+        #expect(m.jitterRMS < 2.5 && m.swimRMS < 3.0)
+    }
+}

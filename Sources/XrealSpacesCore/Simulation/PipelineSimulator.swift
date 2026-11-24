@@ -69,6 +69,19 @@ public struct AnchorMetrics: Sendable, CustomStringConvertible {
     }
 }
 
+/// One sensor sample as it reaches the host (render-frame values; glasses samples are mapped to the raw
+/// sensor frame before being fed to the tracker, exactly like the real stream).
+public struct SensorEvent: Sendable {
+    public var arrival: Double
+    public var isCar: Bool
+    public var time: Double
+    public var gyro: SIMD3<Double>
+    public var accel: SIMD3<Double>
+    public init(arrival: Double, isCar: Bool, time: Double, gyro: SIMD3<Double>, accel: SIMD3<Double>) {
+        self.arrival = arrival; self.isCar = isCar; self.time = time; self.gyro = gyro; self.accel = accel
+    }
+}
+
 public enum PipelineSimulator {
     public static let pixelsPerDegree = 1920.0 / 46.0
 
@@ -81,7 +94,9 @@ public enum PipelineSimulator {
 
     /// Runs the real `HeadTracker` against simulated sensors and measures where the screens appear
     /// relative to where they should be at the moment light reaches the eye.
-    public static func run(truth: [TruthSample], config: PipelineConfig) -> (metrics: AnchorMetrics, frames: [FrameRecord]) {
+    /// - Parameter recorded: real sensor events to replay instead of synthesising them from `truth`.
+    public static func run(truth: [TruthSample], config: PipelineConfig, recorded: [SensorEvent]? = nil,
+                           slowWindow: Double = 5, settle: Double = 5) -> (metrics: AnchorMetrics, frames: [FrameRecord]) {
         guard truth.count > 2 else { return (AnchorMetrics(), []) }
         let step = truth[1].time - truth[0].time
         func truthAt(_ t: Double) -> TruthSample { truth[min(max(Int((t / step).rounded()), 0), truth.count - 1)] }
@@ -90,8 +105,7 @@ public enum PipelineSimulator {
         let gyroToRaw = map.gyro.inverse, accelToRaw = map.accel.inverse
 
         // Build the sensor event streams (arrival time → sample).
-        struct Event { var arrival: Double; var kind: Int; var t: Double; var gyro: SIMD3<Double>; var accel: SIMD3<Double> }
-        var events: [Event] = []
+        var events: [SensorEvent] = recorded ?? []
         func makeStream(_ model: SensorModel, kind: Int, rate: (TruthSample) -> SIMD3<Double>, force: (TruthSample) -> SIMD3<Double>) {
             let dt = 1 / model.rateHz
             let bias = SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()) * (model.gyroBiasMax / 2)
@@ -104,13 +118,15 @@ public enum PipelineSimulator {
                 if model.gyroQuantum > 0 { g = (g / model.gyroQuantum).rounded(.toNearestOrEven) * model.gyroQuantum }
                 let a = force(s) + SIMD3(rng.gaussian(), rng.gaussian(), rng.gaussian()) * asd
                 let arrival = t + model.transportDelay + model.transportJitter * rng.uniform()
-                events.append(Event(arrival: arrival, kind: kind, t: t, gyro: g, accel: a))
+                events.append(SensorEvent(arrival: arrival, isCar: kind == 1, time: t, gyro: g, accel: a))
                 t += dt
             }
         }
-        makeStream(config.glasses, kind: 0, rate: { $0.headRate }, force: { $0.headForce })
-        if config.vehicleMode { makeStream(config.laptop, kind: 1, rate: { $0.laptopRate }, force: { $0.laptopForce }) }
-        events.sort { $0.arrival < $1.arrival }
+        if recorded == nil {
+            makeStream(config.glasses, kind: 0, rate: { $0.headRate }, force: { $0.headForce })
+            if config.vehicleMode { makeStream(config.laptop, kind: 1, rate: { $0.laptopRate }, force: { $0.laptopForce }) }
+            events.sort { $0.arrival < $1.arrival }
+        }
 
         let tracker = HeadTracker(axisMap: map, tuning: config.tuning)
         tracker.setVehicleMode(config.vehicleMode)
@@ -126,9 +142,9 @@ public enum PipelineSimulator {
             let latch = vsync - config.latchLead
             while ei < events.count, events[ei].arrival <= latch {
                 let e = events[ei]
-                if e.kind == 0 {
+                if !e.isCar {
                     let rg = gyroToRaw * e.gyro, ra = accelToRaw * e.accel
-                    tracker.ingest(ImuSample(timestampNs: UInt64(e.t * 1e9), gyro: SIMD3<Float>(rg), accel: SIMD3<Float>(ra)), hostTime: e.arrival)
+                    tracker.ingest(ImuSample(timestampNs: UInt64(e.time * 1e9), gyro: SIMD3<Float>(rg), accel: SIMD3<Float>(ra)), hostTime: e.arrival)
                 } else {
                     tracker.ingestCar(gyro: e.gyro, accel: e.accel, hostTime: e.arrival)
                 }
@@ -143,7 +159,6 @@ public enum PipelineSimulator {
         }
 
         // Align the tracker's frame with the truth frame (constant offset: recenter, laptop mounting yaw).
-        let settle = 5.0
         var acc = simd_quatd(vector: .zero)
         var ref: simd_quatd?
         for f in rendered where f.t >= settle && f.t < settle + 2 {
@@ -160,10 +175,12 @@ public enum PipelineSimulator {
             let v = (e.real < 0 ? -e.imag : e.imag) * 2 * 180 / .pi     // small-angle vector, degrees
             frames.append(FrameRecord(time: f.t, errorX: v.y, errorY: v.x))
         }
-        return (metrics(frames, refreshHz: config.refreshHz), frames)
+        return (metrics(frames, refreshHz: config.refreshHz, slowWindow: slowWindow), frames)
     }
 
-    static func metrics(_ frames: [FrameRecord], refreshHz: Double) -> AnchorMetrics {
+    /// `slowWindow`: seconds of the baseline that separates swim from drift (5 s for simulated truth;
+    /// 1 s for replays, whose offline truth cannot separate slow bias from real motion).
+    static func metrics(_ frames: [FrameRecord], refreshHz: Double, slowWindow: Double = 5) -> AnchorMetrics {
         guard frames.count > 10 else { return AnchorMetrics() }
         let n = frames.count
         func movingAverage(_ x: [Double], window: Int) -> [Double] {
@@ -177,7 +194,7 @@ public enum PipelineSimulator {
             return out
         }
         let ex = frames.map(\.errorX), ey = frames.map(\.errorY)
-        let w2 = Int(refreshHz * 0.5), w02 = Int(refreshHz * 5)
+        let w2 = Int(refreshHz * 0.5), w02 = Int(refreshHz * slowWindow)
         let lx2 = movingAverage(ex, window: w2), ly2 = movingAverage(ey, window: w2)
         let lx02 = movingAverage(ex, window: w02), ly02 = movingAverage(ey, window: w02)
         let ppd = pixelsPerDegree
