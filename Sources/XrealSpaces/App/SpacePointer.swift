@@ -104,7 +104,7 @@ final class SpacePointer {
         let y = g.midY - CGFloat(pitch / Self.pitchRange) * g.height
         CGWarpMouseCursorPosition(CGPoint(x: min(max(x, g.minX + 2), g.maxX - 2), y: min(max(y, g.minY + 2), g.maxY - 2)))
         CGAssociateMouseAndMouseCursorPosition(1)
-        if !cursorHidden { NSCursor.hide(); cursorHidden = true }
+        if !cursorHidden { CursorVisibility.hide(); cursorHidden = true }
         space.pointer(ray: ray)
         Log.info("pointer", String(format: "entered the space at yaw %.1f° pitch %.1f°", yaw, pitch))
     }
@@ -129,7 +129,7 @@ final class SpacePointer {
         space.pointerUp()
         space.pointer(ray: nil)
         glassesWindow()?.ignoresMouseEvents = true
-        if cursorHidden { NSCursor.unhide(); cursorHidden = false }
+        if cursorHidden { CursorVisibility.show(); cursorHidden = false }
         var landing: CGPoint?
         if let (s, uv) = target, let id = displayFor(s.source) {
             let b = CGDisplayBounds(id)

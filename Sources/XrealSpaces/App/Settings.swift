@@ -14,6 +14,8 @@ struct Settings: Codable, Equatable {
     var outputMode = OutputMode.macTracked
     /// Level correction for the view, degrees (pitch up +, roll left +): fixes screens that look tilted
     /// because the displays sit at an angle to the motion sensor, or the glasses sit tilted on the face.
+    /// Head-tracking filter: the Kalman filter (default) or the classic complementary filter.
+    var classicFilter = false
     var levelPitch = 0.0
     var levelRoll = 0.0
     /// Gyro bias of the glasses (render frame, rad/s) from the last still calibration; reused at start.

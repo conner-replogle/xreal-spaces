@@ -123,6 +123,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             MainActor.assumeIsolated { self?.levelNow() }
         }
         tracker.setLevel(pitch: settings.levelPitch, roll: settings.levelRoll)
+        applyFilterChoice()
         // ⌃⌥← / ⌃⌥→ = latency compensation −/+ 2 ms (tune while wearing the glasses).
         latencyDownKey = HotKey(keyCode: UInt32(kVK_LeftArrow), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.nudgeLatency(-2) }
@@ -148,6 +149,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 guard let self else { return }
                 self.userStopped = true
                 self.stopGlasses()
+                CursorVisibility.show()
                 self.statusMessage = "Stopped (⌃⌥X). Use the menu to show screens again."
                 Log.info("app", "emergency stop")
             }
@@ -208,6 +210,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     func applicationWillTerminate(_ notification: Notification) {
         spacePointer.stop()
+        CursorVisibility.show()
         if glassesModeApplied == .glassesAnchored { control.setAndWait(.setUltraWide, 0) }
         recorder.stop()
         cursorGuard.stop()
@@ -840,6 +843,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         flashTitle(String(format: " level %+.1f° / %+.1f°", c.pitch, c.roll))
     }
 
+    func applyFilterChoice() {
+        var t = tracker.currentTuning
+        t.useESKF = !settings.classicFilter
+        tracker.setTuning(t)
+        Log.info("tracking", "filter: \(settings.classicFilter ? "classic" : "Kalman")")
+    }
+
     func setLevel(pitch: Double, roll: Double) {
         settings.levelPitch = pitch
         settings.levelRoll = roll
@@ -1154,6 +1164,7 @@ extension AppController: SettingsActions {
         settings = new
         settings.save()
         if new.motionMode != old.motionMode || new.smoothingMinCutoff != old.smoothingMinCutoff { applyMotionMode() }
+        if new.classicFilter != old.classicFilter { applyFilterChoice() }
         space.lookToFocusEnabled = settings.lookToFocus
         space.seeThroughEnabled = settings.seeThrough
         publishSourceSnapshot()

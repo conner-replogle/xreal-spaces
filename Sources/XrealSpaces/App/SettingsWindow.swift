@@ -112,6 +112,11 @@ struct SettingsView: View {
             }
             Text("Shake your head gently and adjust until the screens hold still (also ⌃⌥← / ⌃⌥→ while wearing the glasses).")
                 .font(.caption).foregroundStyle(.secondary)
+            Picker("Tracking filter", selection: Binding(get: { m.s.classicFilter }, set: { v in m.set { $0.classicFilter = v } })) {
+                Text("Kalman (new)").tag(false)
+                Text("Classic").tag(true)
+            }
+            .pickerStyle(.segmented)
             Toggle("Car mode — cancel car turns and bumps with the MacBook's motion sensors",
                    isOn: Binding(get: { m.s.motionMode == .vehicle }, set: { v in m.set { $0.motionMode = v ? .vehicle : .world } }))
             if m.s.motionMode == .vehicle {
