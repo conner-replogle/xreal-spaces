@@ -513,3 +513,68 @@ import simd
         #expect(m.jitterRMS < 2.5 && m.swimRMS < 3.0)
     }
 }
+
+@Suite struct SpaceLayoutTests {
+    let aspect = 9.0 / 16
+    func a(_ s: ScreenPlacement) -> Double { s.resolution?.aspect ?? 9.0 / 16 }
+
+    @Test func rayAnglesRoundTrip() {
+        let r = SpaceGeometry.ray(yaw: 30, pitch: -10)
+        let (y, p) = SpaceGeometry.angles(of: r)
+        #expect(abs(y - 30) < 1e-9 && abs(p - -10) < 1e-9)
+    }
+
+    @Test func projectionHitsCentreAndEdges() {
+        for c in [0.0, 1.0] {
+            let s = ScreenPlacement(source: .mainDisplay, yaw: 42, pitch: 5, curvature: c)
+            // The screen's own centre direction maps to uv (0.5, 0.5).
+            let p = s.project(s.orientation.act(SIMD3(0, 0, -1)), aspect: aspect)!
+            #expect(abs(p.uv.x - 0.5) < 1e-6 && abs(p.uv.y - 0.5) < 1e-6)
+        }
+        // On a curved screen, the right edge is exactly half the width (in degrees) to the right.
+        let s = ScreenPlacement(source: .mainDisplay, yaw: 0, widthDegrees: 40, curvature: 1)
+        let edge = s.project(SpaceGeometry.ray(yaw: 20, pitch: 0), aspect: aspect)!
+        #expect(abs(edge.uv.x - 1) < 1e-6)
+    }
+
+    @Test func meshMatchesProjection() {
+        let s = ScreenPlacement(source: .mainDisplay, yaw: -30, pitch: 10, distance: 1.2, widthDegrees: 36, curvature: 1)
+        for v in s.mesh(aspect: aspect, segments: 8) {
+            let p = SIMD3<Double>(Double(v.position.x), Double(v.position.y), Double(v.position.z))
+            let hit = s.project(p, aspect: aspect)!
+            #expect(abs(hit.uv.x - Double(v.uv.x)) < 0.01 && abs(hit.uv.y - Double(v.uv.y)) < 0.01)
+        }
+    }
+
+    @Test func hitTestFindsContentHandlesAndNothing() {
+        let screens = SpaceLayoutPreset.dual.screens
+        let main = screens[0], second = screens[1]
+        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 0, pitch: 0), screens: screens, aspect: a).screen == main.id)
+        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 42, pitch: 2), screens: screens, aspect: a).screen == second.id)
+        let topH = main.heightDegrees(aspect: aspect) / 2
+        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 0, pitch: topH + 1.5), screens: screens, aspect: a) == .moveHandle(screen: main.id))
+        if case .resizeHandle(let id, 1, 0) = SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 20.8, pitch: 0), screens: screens, aspect: a) {
+            #expect(id == main.id)
+        } else { Issue.record("expected right-edge resize handle of the main screen") }
+        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 170, pitch: 0), screens: screens, aspect: a) == .none)
+    }
+
+    @Test func dragMovesAndResizes() {
+        let s = ScreenPlacement(source: .mainDisplay, yaw: 0, widthDegrees: 40)
+        let move = ScreenDrag(hit: .moveHandle(screen: s.id), screens: [s], cursorYaw: 0, cursorPitch: 14)!
+        let moved = move.apply(cursorYaw: 10, cursorPitch: 9, aspect: aspect)
+        #expect(abs(moved.yaw - 10) < 1e-9 && abs(moved.pitch - -5) < 1e-9)
+        // Drag the right edge 6° outward: width +6, left edge stays at -20.
+        let resize = ScreenDrag(hit: .resizeHandle(screen: s.id, horizontal: 1, vertical: 0), screens: [s], cursorYaw: 21, cursorPitch: 0)!
+        let r = resize.apply(cursorYaw: 27, cursorPitch: 0, aspect: aspect)
+        #expect(abs(r.widthDegrees - 46) < 1e-9 && abs((r.yaw - r.widthDegrees / 2) - -20) < 1e-9)
+    }
+
+    @Test func presetsUseConsistentVirtualIndices() {
+        for p in SpaceLayoutPreset.builtIn {
+            let idx = p.screens.compactMap { if case .virtual(let i) = $0.source { return i }; return nil }
+            #expect(Set(idx) == Set(0..<p.virtualCount), "\(p.name)")
+            #expect(p.screens.filter { $0.source == .mainDisplay }.count == 1, "\(p.name)")
+        }
+    }
+}
