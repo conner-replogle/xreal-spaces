@@ -196,6 +196,16 @@ struct SettingsView: View {
                     Text("\(Int(m.brightness))").monospacedDigit().frame(width: 24)
                 }
             }
+            if m.s.outputMode == .glassesAnchored {
+                LabeledContent("Canvas scale") {
+                    HStack {
+                        Slider(value: Binding(get: { m.s.canvasPixelsPerDegree }, set: { v in m.set { $0.canvasPixelsPerDegree = (v * 2).rounded() / 2 } }), in: 32...52)
+                        Text(String(format: "%.1f px/°", m.s.canvasPixelsPerDegree)).monospacedDigit().frame(width: 70)
+                    }
+                }
+                Text("If screens jump slightly each time the glasses re-centre, adjust until the jumps disappear (takes effect the next time the glasses view starts).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Toggle("Set the glasses' own modes automatically (Follow / Anchor, stabilizer)",
                    isOn: Binding(get: { m.s.configureGlassesOnStart }, set: { v in m.set { $0.configureGlassesOnStart = v } }))
             Toggle("Start showing screens when the glasses are plugged in",
