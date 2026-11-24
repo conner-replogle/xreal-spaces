@@ -18,6 +18,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
     }
 
     var onClose: (() -> Void)?
+    var onResetLayout: (() -> Void)?
     private let space: SpaceController
     private let tracker: HeadTracker
     private let settingsProvider: () -> Settings?
@@ -320,6 +321,8 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         layoutPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         layoutPopup.target = self; layoutPopup.action = #selector(layoutChanged)
         rebuildLayoutPopup()
+        let reset = NSButton(title: "Reset Layout", target: self, action: #selector(resetLayoutPressed))
+        reset.bezelStyle = .rounded
         let grid = NSButton(checkboxWithTitle: "Room grid", target: self, action: #selector(gridToggled(_:)))
         grid.state = .on
         let gain = NSButton(checkboxWithTitle: "Error ×5", target: self, action: #selector(gainToggled(_:)))
@@ -327,7 +330,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         let help = NSTextField(labelWithString: "drag empty space: look · drag handles: move/resize · scroll on screen: distance · 1–6 presets · C camera · Space pause")
         help.font = .systemFont(ofSize: 10)
         help.textColor = .secondaryLabelColor
-        for v in [cameraControl, headPopup, speedPopup, layoutPopup, grid, gain, help] as [NSView] { bar.addArrangedSubview(v) }
+        for v in [cameraControl, headPopup, speedPopup, layoutPopup, reset, grid, gain, help] as [NSView] { bar.addArrangedSubview(v) }
         return bar
     }
 
@@ -370,6 +373,12 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
 
     @objc private func layoutChanged() {
         if let p = layoutPopup.selectedItem?.representedObject as? SpaceLayoutPreset { space.setLayout(p) }
+        window.makeFirstResponder(view)
+    }
+
+    @objc private func resetLayoutPressed() {
+        onResetLayout?()
+        setManual(yaw: 0, pitch: 0)
         window.makeFirstResponder(view)
     }
 

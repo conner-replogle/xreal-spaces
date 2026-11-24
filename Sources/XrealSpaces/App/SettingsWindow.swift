@@ -19,6 +19,7 @@ protocol SettingsActions: AnyObject {
     func openLog()
     func setLevel(pitch: Double, roll: Double)
     func levelFromCurrentPose()
+    func resetCurrentLayout()
 }
 
 @MainActor
@@ -88,6 +89,10 @@ struct SettingsView: View {
                 if let p = m.layouts.first(where: { $0.name == name }) { m.actions?.chooseLayout(p); m.refresh() }
             })) {
                 ForEach(m.layouts, id: \.name) { p in Text("\(p.name)  (\(p.screens.count) screens)").tag(p.name) }
+            }
+            HStack {
+                Button("Reset Layout") { m.actions?.resetCurrentLayout(); m.refresh() }
+                Text("puts every screen back to the layout's default position, size and distance").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 TextField("Save current layout as", text: $m.newLayoutName).frame(maxWidth: 220)

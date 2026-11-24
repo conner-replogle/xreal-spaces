@@ -667,6 +667,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     @objc private func showPreview() {
         if let p = preview { p.show(); return }
         let p = PreviewController(space: space, device: device, source: self, tracker: tracker, settings: { [weak self] in self?.settings })
+        p.onResetLayout = { [weak self] in self?.resetLayout() }
         p.onClose = { [weak self] in
             guard let self else { return }
             self.preview = nil
@@ -765,6 +766,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     @objc private func selectLayout(_ sender: NSMenuItem) {
         guard let preset = sender.representedObject as? SpaceLayoutPreset else { return }
         space.setLayout(preset)
+    }
+
+    /// Puts every screen back where the layout starts (built-in presets), or the Dual default for custom layouts.
+    @objc func resetLayout() {
+        let preset = SpaceLayoutPreset.builtIn.first { $0.name == space.layout.name } ?? .dual
+        space.setLayout(preset)
+        tracker.recenter()
+        Log.info("space", "layout reset to \(preset.name)")
     }
 
     @objc private func saveLayoutFromMenu() {
@@ -1003,6 +1012,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             lm.addItem(del)
         }
         lm.addItem(.separator())
+        lm.addItem(item("Reset Layout", #selector(resetLayout)))
         lm.addItem(item("Save Current Layout…", #selector(saveLayoutFromMenu)))
         let curved = item("Curved Screens", #selector(toggleCurved))
         curved.state = (space.layout.screens.first?.curvature ?? 1) > 0 ? .on : .off
@@ -1197,5 +1207,6 @@ extension AppController: SettingsActions {
 
     func showVirtualGlasses() { showPreview() }
     func levelFromCurrentPose() { levelNow() }
+    func resetCurrentLayout() { resetLayout() }
     func openLog() { openLogFile() }
 }
