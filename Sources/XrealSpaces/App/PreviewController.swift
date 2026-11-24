@@ -33,6 +33,10 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         var manual = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
         var orbitYaw = 20.0, orbitPitch = 18.0, orbitDistance = 3.2
         var frames: [PipelineSimulator.FrameRecord] = []
+        /// Smoothed true head per frame: the viewer's camera, so the world looks steady (as you perceive it)
+        /// and only our tracking error moves the screens.
+        var cameraPath: [simd_quatd] = []
+        var errorGain = 1.0
         var playStart = CACurrentMediaTime()
         var speed = 1.0
         var paused = false
@@ -130,8 +134,15 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
             let tt = s.frames.first!.time + elapsed.truncatingRemainder(dividingBy: max(span, 1))
             let i = min(s.frames.count - 1, max(0, Int((tt - s.frames.first!.time) * 120)))
             let f = s.frames[i]
-            // Eye at the true pose; the image was drawn for `rendered`, so anchored content lands at truth × rendered⁻¹.
-            return (f.truth, f.truth * f.rendered.inverse)
+            // The image was drawn for `rendered` but the eye was at `truth`, so anchored content lands at
+            // truth × rendered⁻¹ in the world. The camera is the smoothed head, so the grid stays steady.
+            var err = f.truth * f.rendered.inverse
+            if s.errorGain != 1 {
+                if err.real < 0 { err = simd_quatd(vector: -err.vector) }
+                err = simd_quatd(angle: err.angle * s.errorGain, axis: err.angle > 1e-12 ? err.axis : SIMD3(0, 1, 0))
+            }
+            let cam = i < s.cameraPath.count ? s.cameraPath[i] : f.truth
+            return (cam, err)
         }
     }
 
@@ -172,10 +183,12 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let truth = MotionScenario(kind: kind, duration: 45).generate()
             let (m, frames) = PipelineSimulator.run(truth: truth, config: c)
+            let cameraPath = Self.smoothed(frames.map(\.truth), timeConstant: 0.25)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.lock.withLock {
                     self.rs.frames = frames
+                    self.rs.cameraPath = cameraPath
                     self.rs.playStart = CACurrentMediaTime()
                     self.rs.paused = false
                 }
@@ -183,6 +196,19 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
                 self.simStatus = "\(kind.rawValue)\(carMode ? " (car mode)" : "") — grid = real world, screens = our tracking"
             }
         }
+    }
+
+    /// Zero-phase (forward + backward) exponential smoothing of orientations sampled at 120 Hz.
+    nonisolated static func smoothed(_ qs: [simd_quatd], timeConstant: Double) -> [simd_quatd] {
+        guard var acc = qs.first else { return [] }
+        let a = min(1, (1.0 / 120) / timeConstant)
+        var fwd: [simd_quatd] = []
+        fwd.reserveCapacity(qs.count)
+        for q in qs { acc = simd_slerp(acc, q, a); fwd.append(acc) }
+        var out = fwd
+        acc = fwd.last!
+        for i in stride(from: fwd.count - 1, through: 0, by: -1) { acc = simd_slerp(acc, fwd[i], a); out[i] = acc }
+        return out
     }
 
     // MARK: Input
@@ -296,10 +322,12 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         rebuildLayoutPopup()
         let grid = NSButton(checkboxWithTitle: "Room grid", target: self, action: #selector(gridToggled(_:)))
         grid.state = .on
+        let gain = NSButton(checkboxWithTitle: "Error ×5", target: self, action: #selector(gainToggled(_:)))
+        gain.toolTip = "Exaggerate tracking error 5× in simulations so small jitter/swim is easy to see"
         let help = NSTextField(labelWithString: "drag empty space: look · drag handles: move/resize · scroll on screen: distance · 1–6 presets · C camera · Space pause")
         help.font = .systemFont(ofSize: 10)
         help.textColor = .secondaryLabelColor
-        for v in [cameraControl, headPopup, speedPopup, layoutPopup, grid, help] as [NSView] { bar.addArrangedSubview(v) }
+        for v in [cameraControl, headPopup, speedPopup, layoutPopup, grid, gain, help] as [NSView] { bar.addArrangedSubview(v) }
         return bar
     }
 
@@ -324,7 +352,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
     @objc private func headChanged() {
         let modes: [HeadMode] = [.mouse, .glasses, .simulated(.stationary), .simulated(.desk), .simulated(.car), .simulated(.carLooking)]
         let m = modes[headPopup.indexOfSelectedItem]
-        lock.withLock { rs.headMode = m; rs.frames = [] }
+        lock.withLock { rs.headMode = m; rs.frames = []; rs.cameraPath = [] }
         simMetrics = nil
         simStatus = ""
         if case .simulated(let k) = m { startSimulation(k) }
@@ -346,6 +374,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
     }
 
     @objc private func gridToggled(_ b: NSButton) { lock.withLock { rs.roomGrid = b.state == .on } }
+    @objc private func gainToggled(_ b: NSButton) { lock.withLock { rs.errorGain = b.state == .on ? 5 : 1 } }
 
     // MARK: HUD
 
