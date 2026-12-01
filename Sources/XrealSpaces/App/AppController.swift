@@ -120,6 +120,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     // MARK: Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("app", "launch args=\(args.dropFirst().joined(separator: " "))")
+        if args.contains("--reset-space") {
+            // Windows on our displays went back to the Mac's screen when the last run's displays went away.
+            settings.space = Self.macScreenOnly
+            settings.save()
+            Log.info("space", "reset: only the Mac's screen")
+        }
         tracker.setAxisMap(.xrealOne)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "visionpro", accessibilityDescription: "XREAL Spaces")
@@ -1166,6 +1172,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         Log.info("space", "layout reset to \(preset.name)")
     }
 
+    /// Back to the start: every window returns to the Mac's screen, extra screens go away, and only the
+    /// Mac's screen is shown, straight ahead.
+    @objc func resetToMacScreen() {
+        windowPlacer.releaseAll(to: CGMainDisplayID())
+        space.setLayout(Self.macScreenOnly)
+        tracker.recenter()
+        Log.info("space", "reset: only the Mac's screen")
+    }
+
+    static var macScreenOnly: SpaceLayoutPreset {
+        var l = SpaceLayoutPreset.single
+        l.screens = l.screens.map { SpaceTemplate.grid3x3.place($0, inSlot: 4, aspect: 10.0 / 16) }
+        return l
+    }
+
     @objc private func saveLayoutFromMenu() {
         let a = NSAlert()
         a.messageText = "Save Layout"
@@ -1402,6 +1423,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         lm.addItem(.separator())
         lm.addItem(item("Reset Layout", #selector(resetLayout)))
+        lm.addItem(item("Reset to Mac Screen Only", #selector(resetToMacScreen)))
         lm.addItem(item("Save Current Layout…", #selector(saveLayoutFromMenu)))
         let curved = item("Curved Screens", #selector(toggleCurved))
         curved.state = (space.layout.screens.first?.curvature ?? 1) > 0 ? .on : .off
