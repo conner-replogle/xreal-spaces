@@ -181,7 +181,7 @@ final class SpacePointer {
 
     /// When we last moved the pointer ourselves: events already in flight then still carry the old position.
     private var lastWarp = 0.0
-    static let warpSettle = 0.08
+    static let warpSettle = 0.05
 
     private func warp(_ p: CGPoint) {
         CGWarpMouseCursorPosition(p)
@@ -214,7 +214,7 @@ final class SpacePointer {
             else if loc.y <= b.minY + 0.5, dy < 0 { side = 2; amount = -dy }
             else if loc.y >= b.maxY - 1, dy > 0 { side = 3; amount = dy }
             guard side >= 0 else { push = 0; return }
-            cross(from: s, rect: b, at: loc, side: side, amount: amount, tearing: window)
+            cross(from: s, rect: b, at: loc, side: side, amount: amount, overshoot: amount, tearing: window)
             return
         }
         // Left the item it was on: onto another display (macOS crossed), the glasses' display, or a hidden
@@ -233,16 +233,26 @@ final class SpacePointer {
             return
         }
         let edge = CGPoint(x: min(max(loc.x, b.minX), b.maxX - 1), y: min(max(loc.y, b.minY), b.maxY - 1))
-        cross(from: s, rect: b, at: edge, side: side, amount: max(abs(dx), abs(dy), 4), tearing: window, warpBack: true)
+        cross(from: s, rect: b, at: edge, side: side, amount: max(abs(dx), abs(dy), 4), overshoot: over[side], tearing: window, warpBack: true)
     }
 
     /// Off `side` (0 left, 1 right, 2 top, 3 bottom) of item `s` at point `p`: onto the item that way in the
     /// space, else held at the edge (pushing on rises into the layer).
     private func cross(from s: ScreenPlacement, rect b: CGRect, at p: CGPoint, side: Int, amount: Double,
-                       tearing window: PickerWindow?, warpBack: Bool = false) {
+                       overshoot: Double = 0, tearing window: PickerWindow?, warpBack: Bool = false) {
         if window == nil, let (t, uv) = neighbour(of: s, rect: b, at: p, side: side), let tb = shownRect(t) {
-            let q = CGPoint(x: min(max(tb.minX + CGFloat(uv.x) * tb.width, tb.minX + 2), tb.maxX - 3),
-                            y: min(max(tb.minY + CGFloat(uv.y) * tb.height, tb.minY + 2), tb.maxY - 3))
+            // On the near edge of the next item, as far in as the movement went past the edge; the other
+            // coordinate where the space lines up.
+            let o = CGFloat(min(max(overshoot, 1), 24))
+            var q = CGPoint(x: tb.minX + CGFloat(uv.x) * tb.width, y: tb.minY + CGFloat(uv.y) * tb.height)
+            switch side {
+            case 0: q.x = tb.maxX - 1 - o
+            case 1: q.x = tb.minX + o
+            case 2: q.y = tb.maxY - 1 - o
+            default: q.y = tb.minY + o
+            }
+            q.x = min(max(q.x, tb.minX + 1), tb.maxX - 2)
+            q.y = min(max(q.y, tb.minY + 1), tb.maxY - 2)
             warp(q)
             CGAssociateMouseAndMouseCursorPosition(1)
             lastItem = t.id
