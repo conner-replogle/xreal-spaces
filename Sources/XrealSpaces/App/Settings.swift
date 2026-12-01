@@ -31,6 +31,8 @@ struct Settings: Codable, Equatable {
     var savedLayouts: [SpaceLayoutPreset] = []
     /// Fade the screens out while looking down (keyboard, phone), back in when looking up.
     var seeThrough = true
+    /// Grid placement: dragged screens snap into rows and columns (edge to edge, 2° gaps). Off: free.
+    var gridPlacement = true
     /// Move the pointer to the screen you look at after a short dwell.
     var lookToFocus = true
     /// Diagonal field of view of the glasses, degrees (XREAL 1S ≈ 52°).

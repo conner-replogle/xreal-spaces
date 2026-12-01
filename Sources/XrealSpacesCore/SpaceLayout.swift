@@ -50,14 +50,20 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
         simd_quatd(angle: -yaw * .pi / 180, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: pitch * .pi / 180, axis: SIMD3(1, 0, 0))
     }
 
+    /// Curved screens are patches of the sphere around the viewer: every point the same distance away,
+    /// spanning `widthDegrees` × `widthDegrees·aspect` of angle about the screen's centre.
+    public var isSpherical: Bool { curvature >= 0.5 }
+
     /// Vertical angle the screen spans for a content aspect (height / width).
     public func heightDegrees(aspect: Double) -> Double {
+        if isSpherical { return widthDegrees * aspect }
         let w = distance * widthDegrees * .pi / 180          // arc length ≈ physical width
         return 2 * atan(w * aspect / 2 / distance) * 180 / .pi
     }
 
     /// Triangle-strip mesh (positions in the anchored frame, uv 0…1).
     public func mesh(aspect: Double, segments: Int = 48) -> [ScreenVertex] {
+        if isSpherical { return sphereMesh(aspect: aspect, columns: segments, rows: max(8, segments / 2)) }
         var l = ScreenLayout()
         l.radius = distance
         l.screenSpanDegrees = widthDegrees
@@ -72,11 +78,37 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
+    /// A sphere patch as one triangle strip (rows joined by degenerate triangles).
+    func sphereMesh(aspect: Double, columns: Int, rows: Int) -> [ScreenVertex] {
+        let w = widthDegrees, h = heightDegrees(aspect: aspect), q = orientation
+        func vertex(_ u: Double, _ v: Double) -> ScreenVertex {
+            let p = q.act(SpaceGeometry.ray(yaw: (u - 0.5) * w, pitch: (0.5 - v) * h)) * distance
+            return ScreenVertex(position: SIMD4(Float(p.x), Float(p.y), Float(p.z), 1), uv: SIMD2(Float(u), Float(v)))
+        }
+        var out: [ScreenVertex] = []
+        out.reserveCapacity((rows) * (columns + 1) * 2 + rows * 2)
+        for r in 0..<rows {
+            let v0 = Double(r) / Double(rows), v1 = Double(r + 1) / Double(rows)
+            if r > 0 { out.append(vertex(0, v0)) }                // degenerate join from the previous row
+            for c in 0...columns {
+                let u = Double(c) / Double(columns)
+                out.append(vertex(u, v0)); out.append(vertex(u, v1))
+            }
+            if r < rows - 1 { out.append(vertex(1, v1)) }
+        }
+        return out
+    }
+
     /// Where a view ray (unit vector from the eyes, anchored frame) meets the screen's surface:
     /// angular offsets from the screen centre in degrees (x right, y up) and texture coordinates.
     public func project(_ ray: SIMD3<Double>, aspect: Double) -> (dx: Double, dy: Double, uv: SIMD2<Double>)? {
         let d = orientation.inverse.act(simd_normalize(ray))
         guard d.z < -1e-6 else { return nil }                // behind the viewer relative to this screen
+        if isSpherical {
+            let dx = atan2(d.x, -d.z) * 180 / .pi, dy = asin(max(-1, min(1, d.y))) * 180 / .pi
+            let hw = widthDegrees / 2, hh = heightDegrees(aspect: aspect) / 2
+            return (dx, dy, SIMD2((dx + hw) / (2 * hw), (hh - dy) / (2 * hh)))
+        }
         let halfW = widthDegrees / 2
         // Horizontal: azimuth on a cylinder, or the flat-plane equivalent, blended by curvature.
         let azimuth = atan2(d.x, -d.z) * 180 / .pi
@@ -235,7 +267,7 @@ public struct ScreenDrag: Sendable {
 
     /// The screen's placement for the current cursor direction. Resizing keeps the content aspect and
     /// pins the opposite edge.
-    public func apply(cursorYaw: Double, cursorPitch: Double, aspect: Double) -> ScreenPlacement {
+    public func apply(cursorYaw: Double, cursorPitch: Double, aspect: Double, wholeDegrees: Bool = false) -> ScreenPlacement {
         var s = start
         let dYaw = cursorYaw - startYaw, dPitch = cursorPitch - startPitch
         switch kind {
@@ -250,7 +282,8 @@ public struct ScreenDrag: Sendable {
                 let startH = start.heightDegrees(aspect: aspect)
                 dw = start.widthDegrees * (startH + dh) / startH - start.widthDegrees
             }
-            let w = max(Self.minWidth, min(Self.maxWidth, start.widthDegrees + dw))
+            var w = max(Self.minWidth, min(Self.maxWidth, start.widthDegrees + dw))
+            if wholeDegrees { w = w.rounded() }
             let applied = w - start.widthDegrees
             s.widthDegrees = w
             // Keep the opposite edge where it was.
@@ -261,5 +294,68 @@ public struct ScreenDrag: Sendable {
             }
         }
         return s
+    }
+}
+
+/// Grid placement: a dragged screen snaps into line with the others (edge to edge with a gap, rows,
+/// columns, matching edges) when it comes within `reach`; otherwise its centre lands on a `step` grid.
+public enum LayoutSnap {
+    public static let gap = 2.0, reach = 4.0, step = 1.0
+
+    /// Yaw (degrees) from a screen's centre to the middle of its left/right edge, at its own pitch.
+    public static func halfYaw(_ s: ScreenPlacement) -> Double {
+        var c = s
+        c.yaw = 0
+        return SpaceGeometry.angles(of: c.surfacePoint(dx: s.widthDegrees / 2, dy: 0)).yaw
+    }
+
+    static func wrap(_ a: Double) -> Double {
+        var x = a.truncatingRemainder(dividingBy: 360)
+        if x > 180 { x -= 360 } else if x < -180 { x += 360 }
+        return x
+    }
+
+    /// The screen moved to the nearest aligned spot. Two passes: an edge's yaw depends on the row's pitch.
+    public static func snapMove(_ s: ScreenPlacement, others: [ScreenPlacement], aspect: (ScreenPlacement) -> Double) -> ScreenPlacement {
+        let first = snapOnce(s, from: s, others: others, aspect: aspect)
+        var probe = s
+        probe.pitch = first.pitch
+        var second = snapOnce(probe, from: s, others: others, aspect: aspect)
+        second.pitch = first.pitch
+        return second
+    }
+
+    static func snapOnce(_ s: ScreenPlacement, from original: ScreenPlacement, others: [ScreenPlacement], aspect: (ScreenPlacement) -> Double) -> ScreenPlacement {
+        var out = s
+        let hh = s.heightDegrees(aspect: aspect(s)) / 2
+        let hs = halfYaw(s)
+        // Horizontal: columns (centres, left or right edges in line) and edge to edge within a row.
+        var bestX: (d: Double, v: Double)?
+        for o in others {
+            let ho = halfYaw(o), oh = o.heightDegrees(aspect: aspect(o)) / 2
+            // Columns: centres, or left/right edges in line by the screens' own widths (rows differ in pitch).
+            let dw = (s.widthDegrees - o.widthDegrees) / 2
+            var c = [o.yaw, o.yaw - dw, o.yaw + dw]
+            if abs(o.pitch - s.pitch) < hh + oh { c += [o.yaw + ho + gap + hs, o.yaw - ho - gap - hs] }
+            for v in c {
+                let d = abs(wrap(v - s.yaw))
+                if d < reach, d < (bestX?.d ?? .infinity) { bestX = (d, v) }
+            }
+        }
+        out.yaw = bestX?.v ?? (s.yaw / step).rounded() * step
+        // Vertical: rows (centres, tops or bottoms in line) and stacked within a column.
+        let hsNow = halfYaw(out)
+        var bestY: (d: Double, v: Double)?
+        for o in others {
+            let ho = halfYaw(o), oh = o.heightDegrees(aspect: aspect(o)) / 2
+            var c = [o.pitch, o.pitch + oh - hh, o.pitch - oh + hh]
+            if abs(wrap(o.yaw - out.yaw)) < hsNow + ho { c += [o.pitch + oh + gap + hh, o.pitch - oh - gap - hh] }
+            for v in c {
+                let d = abs(v - original.pitch)
+                if d < reach, d < (bestY?.d ?? .infinity) { bestY = (d, v) }
+            }
+        }
+        out.pitch = max(-60, min(60, bestY?.v ?? (original.pitch / step).rounded() * step))
+        return out
     }
 }

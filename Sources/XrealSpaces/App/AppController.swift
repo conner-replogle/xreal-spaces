@@ -36,6 +36,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var glassesWindow: NSWindow?
     private var hotKey: HotKey?
     private var stopHotKey: HotKey?
+    private var gridHotKey: HotKey?
+    /// The world-locked reference sphere (render thread reads it).
+    private let showReferenceGrid = Locked(false)
     private var biasSaveTimer: Timer?
     private var titleResetWork: DispatchWorkItem?
     private var statusMessage = ""
@@ -134,6 +137,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         RunLoop.main.add(saver, forMode: .common)
         biasSaveTimer = saver
+        // ⌃⌥G = reference grid sphere (judge stability and distortion against it).
+        gridHotKey = HotKey(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+            MainActor.assumeIsolated { self?.toggleReferenceGrid() }
+        }
         // ⌃⌥X = emergency stop: take the 3D view off the glasses immediately.
         stopHotKey = HotKey(keyCode: UInt32(kVK_ANSI_X), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated {
@@ -148,6 +155,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
         space.seeThroughEnabled = settings.seeThrough
         space.lookToFocusEnabled = settings.lookToFocus
+        space.gridPlacement = settings.gridPlacement
+        if !UserDefaults.standard.bool(forKey: "sphereLayoutIntroduced") {
+            // Screens on a sphere (2026-12-01): curved screens are sphere patches; the earlier flat test is undone once.
+            UserDefaults.standard.set(true, forKey: "sphereLayoutIntroduced")
+            if space.layout.screens.contains(where: { !$0.isSpherical }) {
+                space.setCurvature(1)
+                settings.space = space.layout
+                settings.save()
+            }
+        }
         space.aspectProvider = { [weak self] s in
             guard let self else { return 9.0 / 16 }
             let idx = self.space.textureIndex(for: s.source)
@@ -820,7 +837,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             let v = try SpaceView(frame: frame, device: device)
             v.source = self
             v.diagonalFOV = settings.diagonalFOV
-            v.sceneProvider = { [space] _ in space.scene() }
+            v.sceneProvider = { [space, showReferenceGrid] _ in space.scene(roomGrid: showReferenceGrid.withLock { $0 }) }
             do {
                 // The frame spans the displays' real angle (1920x1200: tanY = tanX * 1200 / 1920); the record
                 // carries the pose each frame was drawn from, naming our pose stream only while it is fed.
@@ -989,6 +1006,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.seeThroughEnabled = settings.seeThrough
     }
 
+    @objc private func toggleReferenceGrid() {
+        let on = showReferenceGrid.withLock { $0.toggle(); return $0 }
+        Log.info("render", "reference grid \(on ? "on" : "off")")
+    }
+
+    @objc private func toggleGridPlacement() {
+        settings.gridPlacement.toggle(); settings.save()
+        space.gridPlacement = settings.gridPlacement
+    }
+
     @objc private func toggleLookToFocus() {
         settings.lookToFocus.toggle(); settings.save()
         space.lookToFocusEnabled = settings.lookToFocus
@@ -1146,6 +1173,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         lm.addItem(curved)
         layoutItem.submenu = lm
         menu.addItem(layoutItem)
+        let refGrid = item("Reference Grid Sphere  (⌃⌥G)", #selector(toggleReferenceGrid))
+        refGrid.state = showReferenceGrid.withLock { $0 } ? .on : .off
+        menu.addItem(refGrid)
+        let gridItem = item("Grid Placement (snap & align screens)", #selector(toggleGridPlacement))
+        gridItem.state = settings.gridPlacement ? .on : .off
+        menu.addItem(gridItem)
         let ltf = item("Look to Focus", #selector(toggleLookToFocus))
         ltf.state = settings.lookToFocus ? .on : .off
         menu.addItem(ltf)
@@ -1280,6 +1313,7 @@ extension AppController: SettingsActions {
         if new.classicFilter != old.classicFilter { applyFilterChoice() }
         space.lookToFocusEnabled = settings.lookToFocus
         space.seeThroughEnabled = settings.seeThrough
+        space.gridPlacement = settings.gridPlacement
         publishSourceSnapshot()
     }
 

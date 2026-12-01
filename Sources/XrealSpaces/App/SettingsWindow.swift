@@ -127,6 +127,7 @@ struct SettingsView: View {
 
     private var interactionTab: some View {
         Form {
+            Toggle("Grid placement — screens snap into rows and columns (off: free placement)", isOn: Binding(get: { m.s.gridPlacement }, set: { v in m.set { $0.gridPlacement = v } }))
             Toggle("Look to focus — the pointer moves to the screen you look at", isOn: Binding(get: { m.s.lookToFocus }, set: { v in m.set { $0.lookToFocus = v } }))
             Toggle("See-through when looking down at the keyboard or phone", isOn: Binding(get: { m.s.seeThrough }, set: { v in m.set { $0.seeThrough = v } }))
             Toggle("Curved screens", isOn: Binding(get: { (m.actions?.currentLayout.screens.first?.curvature ?? 1) > 0 }, set: { v in

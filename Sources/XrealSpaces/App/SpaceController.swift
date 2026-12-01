@@ -22,6 +22,8 @@ final class SpaceController {
     var alwaysShowHandles = false
     var seeThroughEnabled = true
     var lookToFocusEnabled = true
+    /// Dragged screens snap into line (LayoutSnap); off = free placement.
+    var gridPlacement = true
 
     // See-through fade and look-to-focus dwell.
     private(set) var fade: Float = 1
@@ -36,7 +38,7 @@ final class SpaceController {
     nonisolated(unsafe) private var snapshot = SceneState()
 
     init(layout: SpaceLayoutPreset) {
-        self.layout = layout
+        self.layout = Self.onSphere(layout)
         publish()
     }
 
@@ -54,7 +56,19 @@ final class SpaceController {
 
     func aspect(_ s: ScreenPlacement) -> Double { aspectProvider?(s) ?? s.resolution?.aspect ?? 9.0 / 16 }
 
+    /// Every screen on one sphere: the same distance (the first screen's), curved screens as sphere patches.
+    static func onSphere(_ preset: SpaceLayoutPreset) -> SpaceLayoutPreset {
+        var p = preset
+        let r = p.screens.first?.distance ?? 1.5
+        for i in p.screens.indices { p.screens[i].distance = r }
+        return p
+    }
+
+    /// The radius of the sphere the screens are on, metres.
+    var sphereRadius: Double { layout.screens.first?.distance ?? 1.5 }
+
     func setLayout(_ preset: SpaceLayoutPreset) {
+        let preset = Self.onSphere(preset)
         let structural = preset.virtualCount != layout.virtualCount || preset.hasMain != layout.hasMain
             || (0..<preset.virtualCount).contains { preset.resolution(ofVirtual: $0) != layout.resolution(ofVirtual: $0) }
         layout = preset
@@ -87,7 +101,11 @@ final class SpaceController {
         cursor = a
         if let d = drag {
             if let s = layout.screens.first(where: { $0.id == d.screen }) {
-                updateScreen(d.apply(cursorYaw: a.yaw, cursorPitch: a.pitch, aspect: aspect(s)))
+                var moved = d.apply(cursorYaw: a.yaw, cursorPitch: a.pitch, aspect: aspect(s), wholeDegrees: gridPlacement)
+                if gridPlacement, d.kind == .move {
+                    moved = LayoutSnap.snapMove(moved, others: layout.screens.filter { $0.id != s.id }, aspect: aspect)
+                }
+                updateScreen(moved)
             }
             return hover
         }
@@ -118,11 +136,12 @@ final class SpaceController {
 
     var isDragging: Bool { drag != nil }
 
-    /// Scroll over a screen to push it away / pull it closer.
+    /// Scroll over a screen: the whole sphere of screens comes nearer or goes farther (all at one distance).
     func scroll(deltaY: Double) {
-        guard case let .content(id, _) = hover, var s = layout.screens.first(where: { $0.id == id }) else { return }
-        s.distance = max(0.6, min(4, s.distance * (1 - deltaY * 0.01)))
-        updateScreen(s)
+        guard case .content = hover else { return }
+        let r = max(0.6, min(4, sphereRadius * (1 - deltaY * 0.01)))
+        for i in layout.screens.indices { layout.screens[i].distance = r }
+        publish()
         onLayoutChanged?(layout, false)
     }
 

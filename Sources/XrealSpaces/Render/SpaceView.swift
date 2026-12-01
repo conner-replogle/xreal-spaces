@@ -77,7 +77,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     private struct MeshKey: Equatable { var placement: ScreenPlacement; var aspect: Double }
     private var meshCache: [UUID: (key: MeshKey, buffer: MTLBuffer, count: Int)] = [:]
     private lazy var gridBuffer: (MTLBuffer, Int)? = {
-        let g = OverlayGeometry.roomGrid()
+        let g = OverlayGeometry.referenceSphere()
         return g.withUnsafeBytes { raw in device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, g.count) } }
     }()
 

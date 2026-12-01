@@ -852,3 +852,35 @@ import simd
         #expect(with < 0.05, "tilt \(with)°")
     }
 }
+
+@Suite struct SphereGridTests {
+    let a: (ScreenPlacement) -> Double = { _ in 9.0 / 16 }
+
+    @Test func spherePatchIsAtOneDistanceAndRoundTrips() throws {
+        let s = ScreenPlacement(source: .mainDisplay, yaw: 25, pitch: 15, distance: 1.5, widthDegrees: 40, curvature: 1)
+        for v in s.mesh(aspect: 9.0 / 16) {
+            #expect(abs(simd_length(SIMD3<Float>(v.position.x, v.position.y, v.position.z)) - 1.5) < 1e-5)
+        }
+        let p = s.surfacePoint(dx: 12, dy: -5)
+        let hit = try #require(s.project(simd_normalize(p), aspect: 9.0 / 16))
+        #expect(abs(hit.dx - 12) < 1e-9 && abs(hit.dy + 5) < 1e-9)
+        #expect(abs(s.heightDegrees(aspect: 9.0 / 16) - 22.5) < 1e-12)
+    }
+
+    @Test func snapsEdgeToEdgeInARow() {
+        let left = ScreenPlacement(source: .mainDisplay, yaw: 0, widthDegrees: 40)
+        let moving = ScreenPlacement(source: .virtual(0), yaw: 43.5, pitch: 1.2, widthDegrees: 40)
+        let s = LayoutSnap.snapMove(moving, others: [left], aspect: a)
+        #expect(abs(s.yaw - 42) < 1e-9, "edge to edge with a 2° gap: \(s.yaw)")
+        #expect(abs(s.pitch) < 1e-9, "same row: \(s.pitch)")
+    }
+
+    @Test func stacksAboveInAColumnAndFallsBackToTheGrid() {
+        let below = ScreenPlacement(source: .mainDisplay, yaw: 0, widthDegrees: 40)        // 22.5° tall
+        let moving = ScreenPlacement(source: .virtual(0), yaw: 2.5, pitch: 25.5, widthDegrees: 40)
+        let s = LayoutSnap.snapMove(moving, others: [below], aspect: a)
+        #expect(abs(s.yaw) < 1e-9 && abs(s.pitch - 24.5) < 1e-9, "\(s.yaw) \(s.pitch)")      // 11.25 + 2 + 11.25
+        let far = LayoutSnap.snapMove(ScreenPlacement(source: .virtual(0), yaw: 97.4, pitch: -31.6), others: [below], aspect: a)
+        #expect(far.yaw == 97 && far.pitch == -32)
+    }
+}
