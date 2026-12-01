@@ -131,6 +131,8 @@ public struct OrientationESKF: Sendable {
 
     /// Skip gravity updates (e.g. in a moving car, where acceleration would corrupt tilt and bias).
     public var gravityUpdatesEnabled = true
+    /// Debug: pure gyro integration with the current bias (no rest or gravity updates).
+    public var frozen = false
 
     public mutating func seedBias(_ b: SIMD3<Double>, perDegree: SIMD3<Double>? = nil) {
         bias = b
@@ -224,6 +226,7 @@ public struct OrientationESKF: Sendable {
         } else {
             stillFor = 0
         }
+        if frozen { stillFor = 0 }
         if stillFor > 0 {
             // Measure with the raw gyro: while resting, the surroundings' vibration averages out, and the
             // reference sensor's own noise/bias would otherwise leak into the bias.
@@ -272,7 +275,7 @@ public struct OrientationESKF: Sendable {
                 gravityMode = 0; gated = false               // windows not full yet
             }
         }
-        if gravityUpdatesEnabled, gated, an > 1 {
+        if gravityUpdatesEnabled, gated, !frozen, an > 1 {
             let z = accel / an
             let h = q.inverse.act(SIMD3(0, 1, 0))
             let r = z - h

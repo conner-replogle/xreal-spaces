@@ -37,6 +37,24 @@ final class MotionRecorder {
         }
     }
 
+    /// The head pose we streamed to the glasses (head → world, x y z w) for the sample at host time t.
+    func recordPose(_ t: Double, _ q: SIMD4<Float>) {
+        queue.async {
+            guard self.handle != nil else { return }
+            self.buffer += String(format: "q %.6f %.6f %.6f %.6f %.6f\n", t, q.x, q.y, q.z, q.w)
+            if self.buffer.utf8.count > 64_000 { self.flushLocked() }
+        }
+    }
+
+    /// A free-text marker ("# <time> <text>"), e.g. the wearer pressing ⌃⌥M when they see the problem.
+    func note(_ t: Double, _ text: String) {
+        queue.async {
+            guard self.handle != nil else { return }
+            self.buffer += String(format: "# %.6f ", t) + text + "\n"
+            self.flushLocked()
+        }
+    }
+
     private func flushLocked() {
         guard !buffer.isEmpty else { return }
         handle?.write(Data(buffer.utf8))

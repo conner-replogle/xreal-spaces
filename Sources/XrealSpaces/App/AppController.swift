@@ -37,6 +37,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var hotKey: HotKey?
     private var stopHotKey: HotKey?
     private var gridHotKey: HotKey?
+    private var debugKeys: [HotKey] = []
+    /// Debug switches: frame prediction (render thread reads it), raw gyro tracking.
+    private let framePrediction = Locked(true)
+    private var gyroOnly = false
     /// The world-locked reference sphere (render thread reads it).
     private let showReferenceGrid = Locked(false)
     private var biasSaveTimer: Timer?
@@ -141,6 +145,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         gridHotKey = HotKey(keyCode: UInt32(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.toggleReferenceGrid() }
         }
+        // Debug while wearing the glasses: ⌃⌥P frame prediction on/off, ⌃⌥T raw gyro on/off, ⌃⌥M mark "I see it now".
+        debugKeys = [
+            HotKey(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated { self?.toggleFramePrediction() }
+            },
+            HotKey(keyCode: UInt32(kVK_ANSI_T), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated { self?.toggleGyroOnly() }
+            },
+            HotKey(keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated { self?.markNow() }
+            },
+        ].compactMap { $0 }
         // ⌃⌥X = emergency stop: take the 3D view off the glasses immediately.
         stopHotKey = HotKey(keyCode: UInt32(kVK_ANSI_X), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated {
@@ -189,7 +205,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             tracker.ingest(s, hostTime: t)
             if hostLink.isRunning {
                 let (q, ready) = tracker.latestOrientation
-                if ready { hostLink.sendPose(HostRender.xyzw(q), timestampNs: s.timestampNs) }
+                if ready {
+                    let x = HostRender.xyzw(q)
+                    hostLink.sendPose(x, timestampNs: s.timestampNs)
+                    recorder.recordPose(t, x)
+                }
             }
             recorder.record("h", t, SIMD3(Double(s.gyro.x), Double(s.gyro.y), Double(s.gyro.z)),
                             SIMD3(Double(s.accel.x), Double(s.accel.y), Double(s.accel.z)), temperature: Double(s.temperatureC))
@@ -861,6 +881,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 Log.info("hostrender", String(format: "picture spans %.1f° x %.1f° (tan %.4f x %.4f)", 2 * atan(tx) * 180 / .pi, 2 * atan(ty) * 180 / .pi, tx, ty))
             }
             v.poseProvider = { [tracker, weak self] target in
+                guard self?.framePrediction.withLock({ $0 }) ?? true else { return tracker.pose(at: target).pose.orientation }
                 let extra = self?.sourceLock.withLock { self?.predictionOffset ?? 0.02 } ?? 0.02
                 return tracker.pose(at: target + extra).predicted
             }
@@ -1006,9 +1027,34 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.seeThroughEnabled = settings.seeThrough
     }
 
+    @objc private func toggleFramePrediction() {
+        let on = framePrediction.withLock { $0.toggle(); return $0 }
+        note("prediction \(on ? "ON" : "OFF")")
+    }
+
+    @objc private func toggleGyroOnly() {
+        gyroOnly.toggle()
+        tracker.setGyroOnly(gyroOnly)
+        note("raw gyro \(gyroOnly ? "ON" : "OFF")")
+    }
+
+    private var markCount = 0
+    @objc private func markNow() {
+        markCount += 1
+        note("MARK \(markCount)")
+    }
+
+    /// A debug event: in the log, the recording (if on) and next to the menu bar icon.
+    private func note(_ text: String) {
+        let t = CACurrentMediaTime()
+        Log.info("debug", text)
+        recorder.note(t, text)
+        flashTitle(" " + text)
+    }
+
     @objc private func toggleReferenceGrid() {
         let on = showReferenceGrid.withLock { $0.toggle(); return $0 }
-        Log.info("render", "reference grid \(on ? "on" : "off")")
+        note("grid \(on ? "ON" : "OFF")")
     }
 
     @objc private func toggleGridPlacement() {
