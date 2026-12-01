@@ -508,7 +508,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         if !prepareHostRender(id) { retryStart(); return }
         // Create the extra screens first: macOS remembers an arrangement per set of displays, so adding
         // them can re-apply a saved "mirror" layout. Un-mirroring afterwards saves "extended" for this set.
-        if displays.displayIDs.count < space.layout.virtualCount {
+        if displays.displayIDs.count < space.layout.virtualCount || (!space.windowItems.isEmpty && displays.deskID == nil) {
             createDisplays()
             retryStart()
             return
