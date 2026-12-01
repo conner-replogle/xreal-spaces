@@ -19,7 +19,20 @@ final class VirtualDisplayManager {
 
     var displayIDs: [CGDirectDisplayID] { displays.map(\.displayID) }
 
-    func isOurs(_ id: CGDirectDisplayID) -> Bool { displayIDs.contains(id) }
+    /// The desk: one large display that holds every window placed in the space. Made once; adding,
+    /// moving or removing windows never reconfigures the Mac's displays.
+    private var desk: CGVirtualDisplay?
+    static let deskSpec = Spec(pointsWide: 3200, pointsHigh: 2000, hiDPI: true, refreshRate: 60)
+    var deskID: CGDirectDisplayID? { desk?.displayID }
+
+    func ensureDesk(refreshRate: Double) {
+        guard desk == nil else { return }
+        var spec = Self.deskSpec
+        spec.refreshRate = refreshRate
+        desk = makeDisplay(index: 0, spec: spec, name: "XR Desk", shape: 0x0400)
+    }
+
+    func isOurs(_ id: CGDirectDisplayID) -> Bool { displayIDs.contains(id) || id == deskID }
 
     /// Makes the virtual displays match `wanted` (one spec per display, in order). Displays whose spec
     /// is unchanged are kept, so their capture streams are not disturbed (SCK bug FB17797423 on reconnects);
@@ -37,15 +50,16 @@ final class VirtualDisplayManager {
     }
 
     func destroyAll() {
+        desk = nil
         displays.removeAll()
         specs.removeAll()
     }
 
-    private func makeDisplay(index: Int, spec: Spec) -> CGVirtualDisplay? {
+    private func makeDisplay(index: Int, spec: Spec, name: String? = nil, shape fixedShape: UInt32? = nil) -> CGVirtualDisplay? {
         let scale = spec.hiDPI ? 2 : 1
         let desc = CGVirtualDisplayDescriptor()
         desc.setDispatchQueue(DispatchQueue.main)
-        desc.name = "XR Screen \(index + 1)"
+        desc.name = name ?? "XR Screen \(index + 1)"
         desc.maxPixelsWide = UInt32(spec.pointsWide * scale)
         desc.maxPixelsHigh = UInt32(spec.pointsHigh * scale)
         // ~27" 1920-point-wide panel density (0.31 mm per point) gives macOS a sensible default DPI.
@@ -53,7 +67,7 @@ final class VirtualDisplayManager {
         desc.sizeInMillimeters = CGSize(width: Double(spec.pointsWide) * mmPerPoint, height: Double(spec.pointsHigh) * mmPerPoint)
         desc.vendorID = Self.vendorID
         // Distinct IDs per shape so macOS keeps separate saved settings for portrait/ultrawide screens.
-        let shape: UInt32 = spec.pointsHigh > spec.pointsWide ? 0x0200 : (spec.pointsWide >= spec.pointsHigh * 3 ? 0x0300 : 0x0100)
+        let shape: UInt32 = fixedShape ?? (spec.pointsHigh > spec.pointsWide ? 0x0200 : (spec.pointsWide >= spec.pointsHigh * 3 ? 0x0300 : 0x0100))
         desc.productID = shape + UInt32(index)
         desc.serialNum = 0x5100 + shape + UInt32(index)
         desc.terminationHandler = { _, display in

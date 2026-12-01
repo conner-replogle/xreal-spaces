@@ -20,12 +20,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private let cursorGuard = CursorGuard()
     private let recorder = MotionRecorder()
     private let windowRescuer = WindowRescuer()
-    private lazy var space = SpaceController(layout: settings.space)
+    private lazy var space = SpaceController(layout: settings.space.migratingWindowsToDesk())
     private lazy var spacePointer: SpacePointer = {
         let p = SpacePointer(space: space)
         p.displayFor = { [weak self] src in self?.displayID(for: src) }
         p.onTearOut = { [weak self] w in self?.addWindowItem(w) }
-        p.shownRect = { s, id in s.window != nil ? WindowPlacer.contentRect(display: id) : CGDisplayBounds(id) }
+        p.shownRect = { [weak self] s in self?.shownRect(for: s) }
+        p.onEnterItem = { [weak self] s, at in self?.enterItem(s, at: at) }
         p.glassesDisplay = { [weak self] in self?.glassesTarget() }
         p.glassesWindow = { [weak self] in self?.glassesWindow }
         p.setGuardEnabled = { [weak self] on in self?.cursorGuard.paused = !on }
@@ -205,7 +206,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         space.aspectProvider = { [weak self] s in
             guard let self else { return 9.0 / 16 }
-            let idx = self.space.textureIndex(for: s.source)
+            if s.source == .window, let f = self.windowPlacer.frame(of: s.id), f.width > 0 { return f.height / f.width }
+            let idx = self.space.textureIndex(for: s)
             if idx < self.captures.count { return self.captures[idx].contentAspect }
             if s.source == .mainDisplay, let id = self.mirrorSourceID() {
                 let b = CGDisplayBounds(id); return b.width > 0 ? b.height / b.width : 10.0 / 16
@@ -242,11 +244,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.ui = ui
         space.template = SpaceTemplate.builtIn.first { $0.name == settings.templateName } ?? .grid3x3
         space.onCloseItem = { [weak self] item in self?.closeItem(item) }
-        windowPlacer.displays = { [weak self] in
+        windowPlacer.desk = { [weak self] in self?.displays.deskID }
+        windowPlacer.afterSync = { [weak self] in
+            guard let self else { return }
+            for c in self.captures { if let item = c.item, let f = self.windowPlacer.frame(of: item) { c.followSize(f.size) } }
+        }
+        windowPlacer.items = { [weak self] in
             guard let self else { return [] }
             return self.space.layout.screens.compactMap { s in
-                guard let b = s.window, let id = self.displayID(for: s.source) else { return nil }
-                return (s.id, b, id)
+                guard s.source == .window, let b = s.window else { return nil }
+                let r = s.resolution ?? VirtualResolution(width: 1400, height: 900)
+                return (s.id, b, CGSize(width: r.width, height: r.height))
             }
         }
         imu.onSample = { [tracker, recorder, hostLink] s, t in
@@ -309,6 +317,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         let before = displays.displayIDs
         displays.ensure(specs: specs)
+        displays.ensureDesk(refreshRate: settings.refreshRate)
         if displays.displayIDs != before { restartCaptures() }
         if displays.displayIDs.count < specs.count {
             // Creation fails while the display system is asleep; retry while the screens are wanted.
@@ -340,7 +349,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     private func arrangeNow(glassesID: CGDirectDisplayID?) {
         // A fixed row that doesn't depend on where items are in the space, so it never changes as they move.
-        DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: glassesID)
+        DisplayArranger.arrange(virtualIDs: displays.displayIDs + [displays.deskID].compactMap { $0 }, glassesID: glassesID)
     }
 
     /// Virtual screens exist only while something shows them, so windows are never stranded.
@@ -364,17 +373,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     /// Streams for every shown display. Streams that already show the right thing keep running (restarting
     /// them all blanked every screen for seconds whenever one item was added).
     private func restartCaptures() {
-        let sources = (screensWanted ? [mirrorSourceID()].compactMap { $0 } : []) + displays.displayIDs
-        let windowOf: [CGDirectDisplayID: WindowBinding] = Dictionary(space.layout.screens.compactMap { s in
-            guard let w = s.window, let id = displayID(for: s.source) else { return nil }
-            return (id, w)
-        }, uniquingKeysWith: { a, _ in a })
+        enum Source: Equatable { case display(CGDirectDisplayID), window(UUID) }
+        let displaySources = (screensWanted ? [mirrorSourceID()].compactMap { $0 } : []) + displays.displayIDs
+        let sources: [Source] = displaySources.map { .display($0) }
+            + (screensWanted && displays.deskID != nil ? space.windowItems.map { .window($0.id) } : [])
         var reusable = captures
-        captures = sources.map { id in
-            if let i = reusable.firstIndex(where: { $0.displayID == id && $0.window == windowOf[id] && !$0.failed }) {
-                return reusable.remove(at: i)
+        captures = sources.map { src in
+            switch src {
+            case .display(let id):
+                if let i = reusable.firstIndex(where: { $0.displayID == id && $0.item == nil && !$0.failed }) { return reusable.remove(at: i) }
+                return DisplayCapture(displayID: id, device: device)
+            case .window(let item):
+                if let i = reusable.firstIndex(where: { $0.item == item && !$0.failed }) { return reusable.remove(at: i) }
+                return DisplayCapture(displayID: displays.deskID ?? 0, device: device, item: item,
+                                      windowID: { [weak self] in self?.windowPlacer.windowID(of: item) })
             }
-            return DisplayCapture(displayID: id, device: device, window: windowOf[id])
         }
         let old = reusable
         publishSourceSnapshot()
@@ -383,17 +396,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let fps = settings.refreshRate
         Task {
             for c in old { await c.stop() }
-            // Let the mode switch to HiDPI settle before choosing the capture size.
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
                 Log.info("capture", "Screen Recording permission not granted; showing placeholders")
                 return
             }
-            for c in new {
+            // Windows start right away; new displays get a moment for their HiDPI mode to settle first.
+            for c in new where c.item != nil {
+                do { try await c.start(fps: fps) } catch { Log.info("capture", "window stream failed: \(error.localizedDescription)") }
+            }
+            if new.contains(where: { $0.item == nil }) { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+            for c in new where c.item == nil {
                 do { try await c.start(fps: fps) } catch { Log.info("capture", "start failed for \(c.displayID): \(error.localizedDescription)") }
             }
         }
     }
+
 
     @objc private func screensDidWake() {
         Log.info("app", "screens woke")
@@ -1025,31 +1042,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         headUpdateTimer = t
     }
 
-    /// Look-to-focus: move the pointer to the screen you are looking at and give its window focus.
+    /// Look-to-focus: move the pointer to the item you are looking at (its last spot there) and focus it.
     private func focusScreen(_ s: ScreenPlacement) {
-        guard let id = displayID(for: s.source) else { return }
-        let b = CGDisplayBounds(id)
+        guard let b = shownRect(for: s) else { return }
         let mouse = CGEvent(source: nil)?.location ?? .zero
-        if b.contains(mouse) { return }                       // already there
-        lastPointer[displayKey(for: s.source)] = lastPointer[displayKey(for: s.source)] ?? CGPoint(x: b.midX, y: b.midY)
-        // Remember where the pointer was on the screen we leave, and return to the last spot on the new one.
-        for src in space.layout.screens.map(\.source) {
-            if let d = displayID(for: src), CGDisplayBounds(d).contains(mouse) { lastPointer[displayKey(for: src)] = mouse }
-        }
-        let target = lastPointer[displayKey(for: s.source)]!
+        let current = space.layout.screens.first { shownRect(for: $0)?.contains(mouse) == true && spacePointer.lastItemID == $0.id }
+        if current?.id == s.id { return }                     // already there
+        if let c = current { lastPointer[c.id] = mouse }      // where it was on the item it leaves
+        var target = lastPointer[s.id] ?? CGPoint(x: b.midX, y: b.midY)
+        if !b.contains(target) { target = CGPoint(x: b.midX, y: b.midY) }
         CGWarpMouseCursorPosition(target)
         CGAssociateMouseAndMouseCursorPosition(1)
-        WindowFocus.focusWindow(at: target)
-        Log.info("space", "look-to-focus → \(s.source)")
+        enterItem(s, at: target)
+        spacePointer.noteOn(s.id, at: target)
+        Log.info("space", "look-to-focus → \(s.window?.appName ?? "\(s.source)")")
     }
-    private var lastPointer: [String: CGPoint] = [:]
-    private func displayKey(for source: ScreenSource) -> String { "\(source)" }
+    private var lastPointer: [UUID: CGPoint] = [:]
+
+    /// The pointer arrived on an item: its window comes to the front (and gets the keyboard).
+    private func enterItem(_ s: ScreenPlacement, at p: CGPoint) {
+        if s.source == .window { windowPlacer.raise(item: s.id) } else { WindowFocus.focusWindow(at: p) }
+    }
+
+    /// The part of the Mac's screens an item shows (global points): its display, or its window on the desk.
+    private func shownRect(for s: ScreenPlacement) -> CGRect? {
+        if s.source == .window { return windowPlacer.frame(of: s.id) }
+        return displayID(for: s.source).map { CGDisplayBounds($0) }
+    }
 
     /// The real display showing a screen source.
     private func displayID(for source: ScreenSource) -> CGDirectDisplayID? {
         switch source {
         case .mainDisplay: return mirrorSourceID()
         case .virtual(let i): return i < displays.displayIDs.count ? displays.displayIDs[i] : nil
+        case .window: return displays.deskID
         }
     }
 
@@ -1077,48 +1103,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     private var holdDisplays = false
     private var displaysPending = false
-    private var pendingPins: [(UUID, PickerWindow)] = []
 
     private func makePendingDisplays() {
         guard screensWanted else { return }
         Log.info("space", "layout \(space.layout.name): \(space.layout.screens.count) screens (\(space.layout.virtualCount) virtual)")
         createDisplays()
         restartCaptures()
-        let pins = pendingPins
-        pendingPins = []
-        // Pin once the display exists.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            for (id, w) in pins { self?.windowPlacer.pin(item: id, window: w) }
-        }
     }
 
-    /// A window as its own item (its own virtual display), riding on the dot until it is put down. A window
-    /// already in the space is just picked up.
+    /// A window as an item: it moves onto the desk display (no new display, nothing reconfigured) and is
+    /// streamed on its own; it rides on the dot until it is put down. A window already in the space is
+    /// just picked up.
     private func addWindowItem(_ w: PickerWindow) {
         if let existing = space.layout.screens.first(where: { $0.window == w.binding }) {
             space.carry(existing.id)
             return
         }
-        // A virtual display shaped like the window (points, HiDPI), and the window pinned onto it.
-        // Room above the window for the display's own menu bar (cropped away: only the window is shown).
-        let inset = Int(WindowPlacer.estimatedTopInset)
-        let width = max(800, min(3840, Int(w.size.width) / 2 * 2)), height = max(500, min(2160, (Int(w.size.height) + inset) / 2 * 2))
-        let item = ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0,
-                           resolution: VirtualResolution(width: width, height: height), window: w.binding)
-        holdDisplays = space.arranging
+        let area = windowPlacer.deskArea()?.size ?? CGSize(width: 3200, height: 1970)
+        let width = max(400, min(Int(area.width), Int(w.size.width))), height = max(300, min(Int(area.height), Int(w.size.height)))
+        let item = ScreenPlacement(source: .window, widthDegrees: 36, curvature: 0,
+                                   resolution: VirtualResolution(width: width, height: height), window: w.binding)
+        windowPlacer.pin(item: item.id, window: w)          // known before its stream starts
         space.add(item)
-        let id = space.layout.screens.last?.id
-        if let id { space.carry(id) }                   // it rides on the dot until you click a spot
+        windowPlacer.sync()                                 // onto the desk
+        space.carry(item.id)                                // it rides on the dot until you click a spot
         Log.info("space", "added \(w.binding.appName) — \(w.binding.title) (\(width)x\(height))")
-        if let id { pendingPins.append((id, w)) }
-        if !holdDisplays || !space.carrying {
-            holdDisplays = false
-            if displaysPending { displaysPending = false; makePendingDisplays() }
-            else { let pins = pendingPins; pendingPins = []
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    for (i, w) in pins { self?.windowPlacer.pin(item: i, window: w) }
-                } }
-        }
     }
 
     /// The close button: a window goes back to the Mac's screen; virtual screens and windows leave the space.

@@ -18,7 +18,14 @@ final class SpacePointer {
     /// Real display that shows a screen source.
     var displayFor: (ScreenSource) -> CGDirectDisplayID? = { _ in nil }
     /// The part of an item's display that is shown (a window item: below the display's menu bar).
-    var shownRect: (ScreenPlacement, CGDirectDisplayID) -> CGRect = { _, id in CGDisplayBounds(id) }
+    var shownRect: (ScreenPlacement) -> CGRect? = { _ in nil }
+    /// The pointer went onto an item (its window comes to the front).
+    var onEnterItem: (ScreenPlacement, CGPoint) -> Void = { _, _ in }
+
+    /// The item the pointer is on (the Mac pointer, outside the layer).
+    var lastItemID: UUID? { lastItem }
+    /// Something else put the pointer on an item (look-to-focus).
+    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; push = 0 }
     var glassesDisplay: () -> CGDirectDisplayID? = { nil }
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
@@ -177,13 +184,13 @@ final class SpacePointer {
     /// and pushing on past it rises into the arrange layer.
     private func detectPush(dx: Double, dy: Double, tearing window: PickerWindow? = nil) {
         guard let loc = CGEvent(source: nil)?.location else { return }
-        let here = itemDisplay(containing: loc)
+        let here = item(at: loc)
         let prev: (ScreenPlacement, CGRect)? = lastItem.flatMap { id in
-            space.layout.screens.first { $0.id == id }.flatMap { s in displayFor(s.source).map { (s, shownRect(s, $0)) } }
+            space.layout.screens.first { $0.id == id }.flatMap { s in shownRect(s).map { (s, $0) } }
         }
         lastLoc = loc
         // Still on the shown part of the same item.
-        if let (s, _, b) = here, b.insetBy(dx: -0.5, dy: -0.5).contains(loc), prev == nil || prev!.0.id == s.id {
+        if let (s, b) = here, b.insetBy(dx: -0.5, dy: -0.5).contains(loc), prev == nil || prev!.0.id == s.id {
             lastItem = s.id
             var side = -1, amount = 0.0
             if loc.x <= b.minX + 0.5, dx < 0 { side = 0; amount = -dx }
@@ -217,8 +224,7 @@ final class SpacePointer {
     /// space, else held at the edge (pushing on rises into the layer).
     private func cross(from s: ScreenPlacement, rect b: CGRect, at p: CGPoint, side: Int, amount: Double,
                        tearing window: PickerWindow?, warpBack: Bool = false) {
-        if window == nil, let (t, uv) = neighbour(of: s, rect: b, at: p, side: side), let id = displayFor(t.source) {
-            let tb = shownRect(t, id)
+        if window == nil, let (t, uv) = neighbour(of: s, rect: b, at: p, side: side), let tb = shownRect(t) {
             let q = CGPoint(x: min(max(tb.minX + CGFloat(uv.x) * tb.width, tb.minX + 2), tb.maxX - 3),
                             y: min(max(tb.minY + CGFloat(uv.y) * tb.height, tb.minY + 2), tb.maxY - 3))
             CGWarpMouseCursorPosition(q)
@@ -227,6 +233,7 @@ final class SpacePointer {
             lastLoc = q
             push = 0
             space.pointerIsOn(t.id)
+            onEnterItem(t, q)
             return
         }
         if warpBack {
@@ -291,15 +298,16 @@ final class SpacePointer {
         dropOnRelease = space.carrying
     }
 
-    /// The item whose display holds `p`: its display bounds and the part of it that is shown.
-    private func itemDisplay(containing p: CGPoint) -> (ScreenPlacement, CGRect, CGRect)? {
-        for s in space.layout.screens {
-            guard let id = displayFor(s.source) else { continue }
-            let b = CGDisplayBounds(id)
-            if p.x >= b.minX, p.x <= b.maxX, p.y >= b.minY, p.y <= b.maxY { return (s, b, shownRect(s, id)) }
-        }
+    /// The item whose shown part holds `p`: the one the pointer is on if it still does (windows on the desk
+    /// overlap), else a screen, else a window.
+    private func item(at p: CGPoint) -> (ScreenPlacement, CGRect)? {
+        func holds(_ s: ScreenPlacement) -> CGRect? { shownRect(s).flatMap { $0.insetBy(dx: -0.5, dy: -0.5).contains(p) ? $0 : nil } }
+        if let id = lastItem, let s = space.layout.screens.first(where: { $0.id == id }), let b = holds(s) { return (s, b) }
+        let ordered = space.layout.screens.filter { $0.source != .window } + space.layout.screens.filter { $0.source == .window }
+        for s in ordered { if let b = holds(s) { return (s, b) } }
         return nil
     }
+
 
     // MARK: Entering and leaving the layer
 
@@ -307,7 +315,7 @@ final class SpacePointer {
     private func enter(from loc: CGPoint) {
         guard !active, let gid = glassesDisplay(), CGDisplayIsInMirrorSet(gid) == 0, glassesWindow() != nil else { return }
         dir = gaze()
-        if let (s, b) = itemDisplay(containing: loc).map({ ($0.0, $0.2) }) ?? nearestItemDisplay(to: loc) {
+        if let (s, b) = item(at: loc) ?? nearestItemDisplay(to: loc) {
             let u = Double(min(max((loc.x - b.minX) / b.width, 0), 1)), v = Double(min(max((loc.y - b.minY) / b.height, 0), 1))
             dir = direction(on: s, u: u, v: v)
         }
@@ -331,7 +339,7 @@ final class SpacePointer {
     }
 
     private func nearestItemDisplay(to p: CGPoint) -> (ScreenPlacement, CGRect)? {
-        space.layout.screens.compactMap { s -> (ScreenPlacement, CGRect)? in displayFor(s.source).map { (s, shownRect(s, $0)) } }
+        space.layout.screens.compactMap { s -> (ScreenPlacement, CGRect)? in shownRect(s).map { (s, $0) } }
             .min { hypot($0.1.midX - p.x, $0.1.midY - p.y) < hypot($1.1.midX - p.x, $1.1.midY - p.y) }
     }
 
@@ -357,8 +365,7 @@ final class SpacePointer {
         space.endArranging()
         glassesWindow()?.ignoresMouseEvents = true
         setGuardEnabled(true)
-        if let (s, uv) = landing, let id = displayFor(s.source) {
-            let b = shownRect(s, id)
+        if let (s, uv) = landing, let b = shownRect(s) {
             let p = CGPoint(x: b.minX + CGFloat(min(max(uv.x, 0.002), 0.998)) * b.width,
                             y: b.minY + CGFloat(min(max(uv.y, 0.002), 0.998)) * b.height)
             CGWarpMouseCursorPosition(p)
@@ -366,7 +373,7 @@ final class SpacePointer {
             space.pointerIsOn(s.id)
             lastItem = s.id
             lastLoc = p
-            WindowFocus.focusWindow(at: p)                 // the window landed on is in front again
+            onEnterItem(s, p)                              // the window landed on is in front again
         } else {
             previousApp?.activate()
         }

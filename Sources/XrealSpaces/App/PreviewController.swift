@@ -413,7 +413,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         lines.append("LAYOUT  \(space.layout.name)  (\(space.layout.screens.count) screens, \(space.layout.virtualCount) virtual)")
         for s in space.layout.screens {
             let src: String
-            switch s.source { case .mainDisplay: src = "MacBook"; case .virtual(let i): src = "Virtual \(i + 1)" }
+            switch s.source { case .mainDisplay: src = "MacBook"; case .virtual(let i): src = "Virtual \(i + 1)"; case .window: src = s.window?.appName ?? "Window" }
             let res = s.resolution.map { "\($0.width)×\($0.height)" } ?? "native"
             lines.append(String(format: "  %-10@ yaw %+5.0f° pitch %+4.0f°  %4.1f m  %3.0f° wide  %@", src, s.yaw, s.pitch, s.distance, s.widthDegrees, res))
         }
@@ -442,6 +442,6 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
 
     private func name(_ id: UUID) -> String {
         guard let s = space.layout.screens.first(where: { $0.id == id }) else { return "?" }
-        switch s.source { case .mainDisplay: return "MacBook"; case .virtual(let i): return "Virtual \(i + 1)" }
+        switch s.source { case .mainDisplay: return "MacBook"; case .virtual(let i): return "Virtual \(i + 1)"; case .window: return s.window?.appName ?? "Window" }
     }
 }

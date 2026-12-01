@@ -5,8 +5,10 @@ import simd
 public enum ScreenSource: Codable, Hashable, Sendable {
     /// The Mac's own (built-in or main) display.
     case mainDisplay
-    /// A virtual display created by the app, by index.
+    /// A virtual display created by the app, by index (a whole extra desktop).
     case virtual(Int)
+    /// One app window (the item's `window`), kept on the shared desk display and streamed on its own.
+    case window
 }
 
 /// Resolution of a virtual display, in points.
@@ -157,6 +159,24 @@ public struct SpaceLayoutPreset: Codable, Equatable, Identifiable, Sendable {
 
     /// Number of virtual displays the layout needs.
     public var virtualCount: Int { screens.reduce(0) { if case .virtual(let i) = $1.source { return max($0, i + 1) }; return $0 } }
+
+    /// Window items used to have a virtual display each; now they live on the shared desk display. Converts
+    /// such items and renumbers the remaining virtual displays 0, 1, … in order.
+    public func migratingWindowsToDesk() -> SpaceLayoutPreset {
+        var out = self
+        var renumber: [Int: Int] = [:]
+        for i in out.screens.indices {
+            guard case .virtual(let v) = out.screens[i].source else { continue }
+            if out.screens[i].window != nil { out.screens[i].source = .window; continue }
+            if renumber[v] == nil { renumber[v] = renumber.count }
+        }
+        let order = renumber.keys.sorted()
+        for (n, v) in order.enumerated() { renumber[v] = n }
+        for i in out.screens.indices {
+            if case .virtual(let v) = out.screens[i].source, let n = renumber[v] { out.screens[i].source = .virtual(n) }
+        }
+        return out
+    }
 
     public func resolution(ofVirtual index: Int) -> VirtualResolution {
         screens.first { $0.source == .virtual(index) }?.resolution ?? .landscape1080

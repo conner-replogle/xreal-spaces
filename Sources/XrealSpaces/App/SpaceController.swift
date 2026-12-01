@@ -65,11 +65,19 @@ final class SpaceController {
 
     var hasMainDisplay: Bool { layout.screens.contains { $0.source == .mainDisplay } }
 
-    /// Index of a screen's texture in capture order: the main display first (if shown), then virtual displays.
-    func textureIndex(for source: ScreenSource) -> Int {
-        switch source {
+    /// Window items in a fixed order (by id): their streams follow the display streams in that order.
+    var windowItems: [ScreenPlacement] {
+        layout.screens.filter { $0.source == .window }.sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    /// Index of an item's texture in capture order: the main display first (if shown), then virtual
+    /// displays, then windows.
+    func textureIndex(for item: ScreenPlacement) -> Int {
+        let base = hasMainDisplay ? 1 : 0
+        switch item.source {
         case .mainDisplay: return 0
-        case .virtual(let i): return (hasMainDisplay ? 1 : 0) + i
+        case .virtual(let i): return base + i
+        case .window: return base + layout.virtualCount + (windowItems.firstIndex { $0.id == item.id } ?? 999)
         }
     }
 
@@ -125,12 +133,9 @@ final class SpaceController {
         publish()
     }
 
-    /// Which virtual display shows which window (a change restarts the captures: windows are cropped).
+    /// The window items (a change starts or stops their streams).
     private static func windows(_ l: SpaceLayoutPreset) -> [String] {
-        l.screens.compactMap { s in
-            guard case .virtual(let i) = s.source, let w = s.window else { return nil }
-            return "\(i) \(w.bundleID) \(w.title)"
-        }.sorted()
+        l.screens.filter { $0.source == .window }.map(\.id.uuidString).sorted()
     }
 
     func endArranging() {
@@ -386,7 +391,7 @@ final class SpaceController {
 
     private func publish() {
         var s = SceneState()
-        s.screens = layout.screens.map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0.source), alpha: fade, aspect: aspect($0)) }
+        s.screens = layout.screens.map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0), alpha: fade, aspect: aspect($0)) }
         s.showHandles = alwaysShowHandles || cursor != nil || drag != nil
         s.hover = hover
         s.dragging = drag != nil

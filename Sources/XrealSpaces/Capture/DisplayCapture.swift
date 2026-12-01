@@ -8,9 +8,11 @@ import ScreenCaptureKit
 /// Streams one display with ScreenCaptureKit into zero-copy Metal textures.
 final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     let displayID: CGDirectDisplayID
-    /// Set for a display that holds one app window: only that app is captured, cropped to the window's area
-    /// (no wallpaper, no menu bar), so the window is shown on its own.
-    let window: WindowBinding?
+    /// Set for a window item: only that window is streamed (independent of what covers it on the desk).
+    let item: UUID?
+    private let windowID: (@MainActor () -> CGWindowID?)?
+    private var streamedSize = CGSize.zero
+    private var config: SCStreamConfiguration?
     private let device: MTLDevice
     private var textureCache: CVMetalTextureCache?
     private var stream: SCStream?
@@ -24,9 +26,10 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var started = false
     private(set) var failed = false
 
-    init(displayID: CGDirectDisplayID, device: MTLDevice, window: WindowBinding? = nil) {
+    init(displayID: CGDirectDisplayID, device: MTLDevice, item: UUID? = nil, windowID: (@MainActor () -> CGWindowID?)? = nil) {
         self.displayID = displayID
-        self.window = window
+        self.item = item
+        self.windowID = windowID
         self.device = device
         self.queue = DispatchQueue(label: "capture.\(displayID)", qos: .userInteractive)
         super.init()
@@ -48,6 +51,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start(fps: Double = 60) async throws {
+        if let windowID { try await startWindow(fps: fps, windowID: windowID); return }
         // A freshly created virtual display can take a moment to appear in SCShareableContent.
         var scDisplay: SCDisplay?
         var ownApp: SCRunningApplication?
@@ -68,17 +72,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let cfg = SCStreamConfiguration()
         cfg.width = pixelW
         cfg.height = pixelH
-        var windowApp: SCRunningApplication?
-        if let window {
-            let bounds = CGDisplayBounds(displayID)
-            let area = await MainActor.run { WindowPlacer.contentRect(display: displayID) }
-            let scale = bounds.width > 0 ? Double(pixelW) / bounds.width : 2
-            cfg.sourceRect = CGRect(x: area.minX - bounds.minX, y: area.minY - bounds.minY, width: area.width, height: area.height)
-            cfg.width = Int((area.width * scale).rounded())
-            cfg.height = Int((area.height * scale).rounded())
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            windowApp = content.applications.first { $0.bundleIdentifier == window.bundleID }
-        }
+
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
@@ -88,14 +82,56 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // Leave out our own windows (the Virtual Glasses viewer, the glasses view) — otherwise capturing the
         // screen they sit on shows them inside themselves.
-        let filter = windowApp.map { SCContentFilter(display: scDisplay, including: [$0], exceptingWindows: []) } ?? ownApp.map { SCContentFilter(display: scDisplay, excludingApplications: [$0], exceptingWindows: []) }
+        let filter = ownApp.map { SCContentFilter(display: scDisplay, excludingApplications: [$0], exceptingWindows: []) }
             ?? SCContentFilter(display: scDisplay, excludingWindows: [])
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
         stream = s
         isRunning = true
-        Log.info("capture", "started display \(displayID) at \(cfg.width)x\(cfg.height)" + (window.map { " (only \($0.appName)'s window)" } ?? ""))
+        Log.info("capture", "started display \(displayID) at \(cfg.width)x\(cfg.height)")
+    }
+
+    /// One window, at the desk's pixel density; it follows the window's size (`followSize`).
+    private func startWindow(fps: Double, windowID: @MainActor () -> CGWindowID?) async throws {
+        var scWindow: SCWindow?
+        for attempt in 0..<20 {
+            if let id = await MainActor.run(body: { windowID() }) {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                scWindow = content.windows.first { $0.windowID == id }
+                if scWindow != nil { break }
+            }
+            if attempt == 0 { Log.info("capture", "waiting for the window of item \(item?.uuidString.prefix(8) ?? "?")") }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        guard let scWindow else { throw NSError(domain: "DisplayCapture", code: 2, userInfo: [NSLocalizedDescriptionKey: "window not found"]) }
+        let cfg = SCStreamConfiguration()
+        let size = scWindow.frame.size
+        cfg.width = max(2, Int(size.width * 2)); cfg.height = max(2, Int(size.height * 2))
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        cfg.queueDepth = 3
+        cfg.showsCursor = true
+        cfg.capturesAudio = false
+        cfg.ignoreShadowsSingleWindow = true
+        let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scWindow), configuration: cfg, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await s.startCapture()
+        stream = s
+        config = cfg
+        streamedSize = size
+        isRunning = true
+        Log.info("capture", "started window \(scWindow.windowID) (\(scWindow.owningApplication?.applicationName ?? "?")) at \(cfg.width)x\(cfg.height)")
+    }
+
+    /// The window was resized: stream it at its new size.
+    func followSize(_ size: CGSize) {
+        guard let s = stream, let cfg = config, size.width > 1, size.height > 1,
+              abs(size.width - streamedSize.width) > 1 || abs(size.height - streamedSize.height) > 1 else { return }
+        streamedSize = size
+        cfg.width = Int(size.width * 2); cfg.height = Int(size.height * 2)
+        s.updateConfiguration(cfg) { _ in }
     }
 
     func stop() async {

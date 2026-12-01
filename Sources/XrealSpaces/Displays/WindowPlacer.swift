@@ -2,16 +2,25 @@ import AppKit
 import ApplicationServices
 import XrealSpacesCore
 
-/// Puts app windows into the space: each placed window has a virtual display of its own, and this moves
-/// the window onto it and keeps it filling it (Accessibility API). Taking the item out, or stopping, puts
-/// the window back on the Mac's screen.
+/// The window behind an AX element (private but long-standing; used by every window manager on macOS).
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+/// Puts app windows into the space. Every placed window lives on the one shared desk display, stacked at
+/// its top-left corner at its own size; each is streamed on its own (windows covering it don't matter), and
+/// the one the pointer goes onto is raised so clicks and typing reach it. Taking an item out, or stopping,
+/// puts its window back on the Mac's screen.
 @MainActor
 final class WindowPlacer {
-    private struct Pin { var pid: pid_t; var window: AXUIElement; var binding: WindowBinding }
+    private struct Pin { var pid: pid_t; var window: AXUIElement; var binding: WindowBinding; var windowID: CGWindowID }
     private var pins: [UUID: Pin] = [:]
     private var timer: Timer?
-    /// Item → the display it should fill (refreshed by the app).
-    var displays: () -> [(item: UUID, binding: WindowBinding, display: CGDirectDisplayID)] = { [] }
+    /// The shared desk display.
+    var desk: () -> CGDirectDisplayID? = { nil }
+    /// After each sync (once a second): streams follow their windows' sizes.
+    var afterSync: () -> Void = {}
+    /// The window items: which window, and its size in points.
+    var items: () -> [(item: UUID, binding: WindowBinding, size: CGSize)] = { [] }
 
     func start() {
         guard timer == nil else { return }
@@ -22,28 +31,56 @@ final class WindowPlacer {
 
     func stop() { timer?.invalidate(); timer = nil }
 
-    /// Remembers which real window an item shows (from the picker).
+    /// Remembers which real window an item shows (picker or torn out) and moves it onto the desk.
     func pin(item: UUID, window w: PickerWindow) {
         guard let ax = Self.axWindow(pid: w.pid, windowID: w.windowID, title: w.binding.title) else {
             Log.info("windows", "couldn't reach \(w.binding.appName)'s window (Accessibility permission?)")
             return
         }
-        pins[item] = Pin(pid: w.pid, window: ax, binding: w.binding)
+        pins[item] = Pin(pid: w.pid, window: ax, binding: w.binding, windowID: w.windowID)
         sync()
     }
 
-    /// Moves every placed window onto its display, filling it; finds windows again after a relaunch.
+    /// The window an item shows (for its stream).
+    func windowID(of item: UUID) -> CGWindowID? {
+        if pins[item] == nil { sync() }
+        return pins[item]?.windowID
+    }
+
+    /// Where an item's window is (global points): the part of the desk the pointer works in for it.
+    func frame(of item: UUID) -> CGRect? {
+        guard let id = pins[item]?.windowID else { return nil }
+        return Self.bounds(of: id)
+    }
+
+    /// The desk's area below its menu bar, where windows go.
+    func deskArea() -> CGRect? {
+        guard let d = desk() else { return nil }
+        return Self.contentRect(display: d)
+    }
+
+    /// Brings an item's window to the front of the desk and its app to the front (it gets the keyboard).
+    func raise(item: UUID) {
+        guard let pin = pins[item] else { return }
+        AXUIElementPerformAction(pin.window, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(pin.window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        NSRunningApplication(processIdentifier: pin.pid)?.activate()
+    }
+
+    /// Keeps every placed window on the desk at its size; finds windows again after a relaunch.
     func sync() {
-        for entry in displays() {
+        guard let area = deskArea(), area.width > 0 else { return }
+        for entry in items() {
             if pins[entry.item] == nil, let found = Self.find(entry.binding) { pins[entry.item] = found }
             guard let pin = pins[entry.item] else { continue }
-            let want = Self.contentRect(display: entry.display)
-            guard want.width > 0 else { continue }
+            let want = CGRect(x: area.minX, y: area.minY,
+                              width: min(entry.size.width, area.width), height: min(entry.size.height, area.height))
             guard let now = Self.frame(of: pin.window) else { pins[entry.item] = nil; continue }   // window gone
             if abs(now.minX - want.minX) > 2 || abs(now.minY - want.minY) > 2 || abs(now.width - want.width) > 2 || abs(now.height - want.height) > 2 {
                 Self.setFrame(pin.window, want)
             }
         }
+        afterSync()
     }
 
     /// Puts an item's window back on `display` (centred, as large as fits) and forgets it.
@@ -60,23 +97,25 @@ final class WindowPlacer {
         for id in Array(pins.keys) { release(item: id, to: display) }
     }
 
-    // MARK: The window's area on its display
+    // MARK: Geometry
 
-    /// Menu bar height when each display has its own (macOS keeps windows below it), before the display exists.
-    static var estimatedTopInset: CGFloat { NSScreen.screensHaveSeparateSpaces ? 24 : 0 }
-
-    /// The part of a window's display the window fills (global points): all of it below the display's own
-    /// menu bar. Only this part is captured and shown, so the window appears on its own.
+    /// A display's area below its own menu bar (global points); macOS keeps windows below it.
     static func contentRect(display: CGDirectDisplayID) -> CGRect {
         let b = CGDisplayBounds(display)
-        guard b.width > 0 else { return b }
-        var top = estimatedTopInset
-        if top > 0, let screen = NSScreen.screens.first(where: {
+        guard b.width > 0, NSScreen.screensHaveSeparateSpaces else { return b }
+        var top: CGFloat = 24
+        if let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
         }) {
             top = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
         }
         return CGRect(x: b.minX, y: b.minY + top, width: b.width, height: b.height - top)
+    }
+
+    static func bounds(of id: CGWindowID) -> CGRect? {
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+              let bd = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: bd)
     }
 
     // MARK: Accessibility helpers
@@ -93,44 +132,46 @@ final class WindowPlacer {
 
     static func setFrame(_ w: AXUIElement, _ r: CGRect) {
         var pos = r.origin, size = r.size
-        // Size, position, size: some apps clamp the size to the display the window is still on.
-        if let s = AXValueCreate(.cgSize, &size) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, s) }
+        // Position, size, position: some apps clamp the size to the display the window is still on.
         if let p = AXValueCreate(.cgPoint, &pos) { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, p) }
         if let s = AXValueCreate(.cgSize, &size) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, s) }
+        if let p = AXValueCreate(.cgPoint, &pos) { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, p) }
     }
 
-    /// The app's AX window matching a CGWindow (by frame, then title).
+    /// The app's AX window for a CGWindow (by window number, then frame, then title).
     static func axWindow(pid: pid_t, windowID: CGWindowID, title: String) -> AXUIElement? {
-        let app = AXUIElementCreateApplication(pid)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return nil }
-        let cgFrame: CGRect? = {
-            guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]])?.first,
-                  let bd = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
-            return CGRect(dictionaryRepresentation: bd)
-        }()
-        if let f = cgFrame, let byFrame = windows.first(where: { w in
+        let windows = axWindows(pid: pid)
+        if let byID = windows.first(where: { axWindowID($0) == windowID }) { return byID }
+        if let f = bounds(of: windowID), let byFrame = windows.first(where: { w in
             frame(of: w).map { abs($0.minX - f.minX) < 3 && abs($0.minY - f.minY) < 3 && abs($0.width - f.width) < 3 } ?? false
         }) { return byFrame }
-        return windows.first { w in
-            var t: CFTypeRef?
-            return AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t) == .success && (t as? String) == title
-        }
+        return windows.first { self.title(of: $0) == title }
+    }
+
+    private static func axWindows(pid: pid_t) -> [AXUIElement] {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &value) == .success
+        else { return [] }
+        return value as? [AXUIElement] ?? []
+    }
+
+    private static func title(of w: AXUIElement) -> String? {
+        var t: CFTypeRef?
+        return AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t) == .success ? t as? String : nil
+    }
+
+    static func axWindowID(_ w: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(w, &id) == .success && id != 0 ? id : nil
     }
 
     /// Finds a window again by app and title (after a relaunch).
     private static func find(_ b: WindowBinding) -> Pin? {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: b.bundleID).first else { return nil }
-        let ax = AXUIElementCreateApplication(app.processIdentifier)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(ax, kAXWindowsAttribute as CFString, &value) == .success,
-              let windows = value as? [AXUIElement] else { return nil }
-        let match = windows.first { w in
-            var t: CFTypeRef?
-            return AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t) == .success && (t as? String) == b.title
-        } ?? windows.first
-        return match.map { Pin(pid: app.processIdentifier, window: $0, binding: b) }
+        let windows = axWindows(pid: app.processIdentifier)
+        guard let match = windows.first(where: { title(of: $0) == b.title }) ?? windows.first,
+              let id = axWindowID(match) else { return nil }
+        return Pin(pid: app.processIdentifier, window: match, binding: b, windowID: id)
     }
 
     /// The front-most ordinary app window at a point (global points), not ours.
@@ -149,12 +190,6 @@ final class WindowPlacer {
             return PickerWindow(windowID: id, pid: pid, binding: binding, size: f.size)
         }
         return nil
-    }
-
-    static func bounds(of id: CGWindowID) -> CGRect? {
-        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
-              let bd = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
-        return CGRect(dictionaryRepresentation: bd)
     }
 
     /// Open windows worth offering (normal layer, not ours, not tiny, not already in the space).

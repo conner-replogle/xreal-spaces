@@ -1017,3 +1017,18 @@ import simd
         #expect(abs(slid.yaw - t.slots[5].yaw) < 0.01)            // pushed out to the right, edge to edge
     }
 }
+
+@Suite struct DeskMigrationTests {
+    @Test func windowItemsMoveToTheDeskAndScreensRenumber() {
+        let w = WindowBinding(bundleID: "a", appName: "A", title: "t")
+        let l = SpaceLayoutPreset(name: "x", screens: [
+            ScreenPlacement(source: .mainDisplay),
+            ScreenPlacement(source: .virtual(0), window: w),
+            ScreenPlacement(source: .virtual(1)),
+            ScreenPlacement(source: .virtual(2), window: w),
+            ScreenPlacement(source: .virtual(3)),
+        ]).migratingWindowsToDesk()
+        #expect(l.screens.map(\.source) == [.mainDisplay, .window, .virtual(0), .window, .virtual(1)])
+        #expect(l.virtualCount == 2)
+    }
+}
