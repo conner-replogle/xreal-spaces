@@ -37,9 +37,10 @@ enum DisplayArranger {
         let entries = list.map { SpatialArrangement.Item(key: Int($0.id), yaw: $0.yaw, pitch: $0.pitch, heightDegrees: $0.heightDegrees,
                                                           size: CGDisplayBounds($0.id).size) }
         var plan = SpatialArrangement.plan(entries, anchorKey: Int(mainID))
-        if let g = glassesID, let corner = plan.min(by: { ($0.value.y, $0.value.x) < ($1.value.y, $1.value.x) }) {
+        // The glasses' own display: left of everything, touching only the leftmost item's left edge.
+        if let g = glassesID, let leftmost = plan.min(by: { ($0.value.x, $0.value.y) < ($1.value.x, $1.value.y) }) {
             let gs = CGDisplayBounds(g).size
-            plan[Int(g)] = CGPoint(x: corner.value.x - gs.width, y: corner.value.y)
+            plan[Int(g)] = CGPoint(x: leftmost.value.x - gs.width, y: leftmost.value.y)
         }
         let needed = plan.filter { key, o in
             let b = CGDisplayBounds(CGDirectDisplayID(key))
