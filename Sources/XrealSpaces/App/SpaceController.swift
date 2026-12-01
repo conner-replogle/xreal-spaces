@@ -176,6 +176,18 @@ final class SpaceController {
         setLayout(l)
     }
 
+    /// Where the space pointer may go: around the items and the toolbar, plus `margin` degrees, so it can't
+    /// wander off behind you. (min yaw, max yaw, min pitch, max pitch)
+    func pointerBounds(margin: Double = 8) -> (minYaw: Double, maxYaw: Double, minPitch: Double, maxPitch: Double)? {
+        var boxes = layout.screens.filter { $0.id != drag?.screen }.map { s in
+            (yaw: s.yaw, pitch: s.pitch, hw: LayoutSnap.halfYaw(s), hh: s.heightDegrees(aspect: aspect(s)) / 2)
+        }
+        if arranging, let ui { boxes += ui.areas.map { (yaw: $0.yaw, pitch: $0.pitch, hw: $0.hw, hh: $0.hh) } }
+        guard !boxes.isEmpty else { return nil }
+        return (boxes.map { $0.yaw - $0.hw }.min()! - margin, boxes.map { $0.yaw + $0.hw }.max()! + margin,
+                max(-85, boxes.map { $0.pitch - $0.hh }.min()! - margin), min(85, boxes.map { $0.pitch + $0.hh }.max()! + margin))
+    }
+
     /// Picks up an item: it follows the dot (never over another item) until `drop()`.
     func carry(_ id: UUID) {
         guard arranging, let c = cursor, var s = layout.screens.first(where: { $0.id == id }) else { return }

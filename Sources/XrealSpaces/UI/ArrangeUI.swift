@@ -63,6 +63,16 @@ final class ArrangeUI {
 
     func close() { pickerOpen = false; hover = nil }
 
+    /// Directions the toolbar (and picker, when open) cover: (centre yaw, pitch, half width, half height).
+    var areas: [(yaw: Double, pitch: Double, hw: Double, hh: Double)] {
+        var out = [(anchor.yaw, anchor.pitch, Self.toolbarWidthDegrees / 2, 4.0)]
+        if pickerOpen {
+            let p = pickerPlacement(aspect: 1.0)                  // generous: picker is at most square
+            out.append((p.yaw, p.pitch, Self.pickerWidthDegrees / 2, Template.flatHeight(Self.pickerWidthDegrees, aspect: 1.0) / 2))
+        }
+        return out
+    }
+
     // MARK: Geometry
 
     private func toolbarPlacement(aspect: Double) -> ScreenPlacement {

@@ -149,6 +149,11 @@ final class SpacePointer {
             let cx = max(-60, min(60, dx)), cy = max(-60, min(60, dy))
             dir.yaw += cx * Self.degreesPerPoint
             dir.pitch = max(-80, min(80, dir.pitch - cy * Self.degreesPerPoint))
+            // A border: the dot stays around the items and toolbar (it can't get lost behind you).
+            if let b = space.pointerBounds() {
+                dir.yaw = min(max(dir.yaw, b.minYaw), b.maxYaw)
+                dir.pitch = min(max(dir.pitch, b.minPitch), b.maxPitch)
+            }
             if let p = pending, hypot(dir.yaw - p.dir.yaw, dir.pitch - p.dir.pitch) > Self.dragThreshold {
                 // The press on a window became a drag: grab it where the press was.
                 pending = nil
@@ -234,8 +239,10 @@ final class SpacePointer {
             push = 0
             space.pointerIsOn(t.id)
             onEnterItem(t, q)
+            Log.info("pointer", "crossed \(["left", "right", "up", "down"][side]) from \(name(s)) to \(name(t))")
             return
         }
+        if push == 0 { Log.info("pointer", "edge \(["left", "right", "up", "down"][side]) of \(name(s)): nothing that way") }
         if warpBack {
             CGWarpMouseCursorPosition(p)
             CGAssociateMouseAndMouseCursorPosition(1)
@@ -243,6 +250,8 @@ final class SpacePointer {
         }
         accumulate(side: side, amount: amount, at: p, tearing: window)
     }
+
+    private func name(_ s: ScreenPlacement) -> String { s.window?.appName ?? (s.source == .mainDisplay ? "Mac screen" : "\(s.source)") }
 
     /// The item next to `s` off `side`, looking out from point `p` on it, and where on it (texture uv).
     private func neighbour(of s: ScreenPlacement, rect b: CGRect, at p: CGPoint, side: Int) -> (ScreenPlacement, SIMD2<Double>)? {
