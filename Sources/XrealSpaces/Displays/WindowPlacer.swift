@@ -37,11 +37,8 @@ final class WindowPlacer {
         for entry in displays() {
             if pins[entry.item] == nil, let found = Self.find(entry.binding) { pins[entry.item] = found }
             guard let pin = pins[entry.item] else { continue }
-            let b = CGDisplayBounds(entry.display)
-            guard b.width > 0 else { continue }
-            // Leave room for the display's menu bar when each display has its own.
-            let top = NSScreen.screensHaveSeparateSpaces ? 25.0 : 0
-            let want = CGRect(x: b.minX, y: b.minY + top, width: b.width, height: b.height - top)
+            let want = Self.contentRect(display: entry.display)
+            guard want.width > 0 else { continue }
             guard let now = Self.frame(of: pin.window) else { pins[entry.item] = nil; continue }   // window gone
             if abs(now.minX - want.minX) > 2 || abs(now.minY - want.minY) > 2 || abs(now.width - want.width) > 2 || abs(now.height - want.height) > 2 {
                 Self.setFrame(pin.window, want)
@@ -61,6 +58,25 @@ final class WindowPlacer {
 
     func releaseAll(to display: CGDirectDisplayID) {
         for id in Array(pins.keys) { release(item: id, to: display) }
+    }
+
+    // MARK: The window's area on its display
+
+    /// Menu bar height when each display has its own (macOS keeps windows below it), before the display exists.
+    static var estimatedTopInset: CGFloat { NSScreen.screensHaveSeparateSpaces ? 24 : 0 }
+
+    /// The part of a window's display the window fills (global points): all of it below the display's own
+    /// menu bar. Only this part is captured and shown, so the window appears on its own.
+    static func contentRect(display: CGDirectDisplayID) -> CGRect {
+        let b = CGDisplayBounds(display)
+        guard b.width > 0 else { return b }
+        var top = estimatedTopInset
+        if top > 0, let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+        }) {
+            top = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
+        }
+        return CGRect(x: b.minX, y: b.minY + top, width: b.width, height: b.height - top)
     }
 
     // MARK: Accessibility helpers
@@ -115,6 +131,30 @@ final class WindowPlacer {
             return AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t) == .success && (t as? String) == b.title
         } ?? windows.first
         return match.map { Pin(pid: app.processIdentifier, window: $0, binding: b) }
+    }
+
+    /// The front-most ordinary app window at a point (global points), not ours.
+    static func window(at point: CGPoint) -> PickerWindow? {
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for w in list {                                        // front to back
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+                  let bd = w[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd),
+                  f.contains(point) else { continue }
+            guard pid != me, let id = w[kCGWindowNumber as String] as? CGWindowID,
+                  let app = NSRunningApplication(processIdentifier: pid), let bundle = app.bundleIdentifier else { return nil }
+            let binding = WindowBinding(bundleID: bundle, appName: app.localizedName ?? (w[kCGWindowOwnerName as String] as? String ?? "App"),
+                                        title: w[kCGWindowName as String] as? String ?? "")
+            return PickerWindow(windowID: id, pid: pid, binding: binding, size: f.size)
+        }
+        return nil
+    }
+
+    static func bounds(of id: CGWindowID) -> CGRect? {
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first,
+              let bd = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: bd)
     }
 
     /// Open windows worth offering (normal layer, not ours, not tiny, not already in the space).

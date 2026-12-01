@@ -31,23 +31,39 @@ public enum SpatialArrangement {
     }
 
     /// Top-left origins (global CG points, y down) for every item, with the anchor's display at `anchorOrigin`.
+    /// Rows touch top to bottom; each row is shifted so that the pair of items closest in yaw between it and
+    /// the row next to it (toward the anchor's row) sit exactly above one another: straight up or down from
+    /// an item reaches the item above or below it in the space.
     public static func plan(_ items: [Item], anchorKey: Int, anchorOrigin: CGPoint = .zero) -> [Int: CGPoint] {
         guard items.contains(where: { $0.key == anchorKey }) else { return [:] }
         let rs = rows(items)
-        // Lay out in a scratch space: rows top to bottom, each row's displays left to right.
+        let anchorRow = rs.firstIndex { $0.contains { $0.key == anchorKey } }!
+        // Each row's displays touch left to right; x within the row first.
+        var local: [[Double]] = rs.map { row in
+            var x = 0.0
+            return row.map { it in defer { x += it.size.width }; return x }
+        }
+        // Rows outward from the anchor's, each lined up with its already placed neighbour.
+        var order: [(row: Int, ref: Int)] = []
+        if anchorRow > 0 { for r in stride(from: anchorRow - 1, through: 0, by: -1) { order.append((r, r + 1)) } }
+        for r in (anchorRow + 1)..<max(anchorRow + 1, rs.count) { order.append((r, r - 1)) }
+        for (r, ref) in order {
+            var best: (d: Double, shift: Double)?
+            for (i, it) in rs[r].enumerated() {
+                for (j, o) in rs[ref].enumerated() {
+                    let d = abs(it.yaw - o.yaw)
+                    let shift = (local[ref][j] + o.size.width / 2) - (local[r][i] + it.size.width / 2)
+                    if d < (best?.d ?? .infinity) { best = (d, shift) }
+                }
+            }
+            if let b = best { local[r] = local[r].map { $0 + b.shift } }
+        }
         var origins: [Int: CGPoint] = [:]
         var y = 0.0
-        for row in rs {
+        for (r, row) in rs.enumerated() {
             let height = row.map(\.size.height).max() ?? 0
-            // Horizontal position: the item nearest straight ahead (yaw 0) in each row lines up with x = 0
-            // (the anchor's column), so rows overlap and the pointer can cross up and down.
-            let pivot = row.enumerated().min { abs($0.element.yaw) < abs($1.element.yaw) }!.offset
-            var x = -row[..<pivot].reduce(0) { $0 + $1.size.width }
-            // Centre the pivot item on the column.
-            x -= row[pivot].size.width / 2
-            for it in row {
-                origins[it.key] = CGPoint(x: x, y: y + (height - it.size.height) / 2)
-                x += it.size.width
+            for (i, it) in row.enumerated() {
+                origins[it.key] = CGPoint(x: local[r][i], y: y + (height - it.size.height) / 2)
             }
             y += height
         }

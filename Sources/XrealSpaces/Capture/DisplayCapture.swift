@@ -2,11 +2,15 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import Metal
+import XrealSpacesCore
 import ScreenCaptureKit
 
 /// Streams one display with ScreenCaptureKit into zero-copy Metal textures.
 final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     let displayID: CGDirectDisplayID
+    /// Set for a display that holds one app window: only that app is captured, cropped to the window's area
+    /// (no wallpaper, no menu bar), so the window is shown on its own.
+    let window: WindowBinding?
     private let device: MTLDevice
     private var textureCache: CVMetalTextureCache?
     private var stream: SCStream?
@@ -17,8 +21,9 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var frameCount = 0
     private(set) var isRunning = false
 
-    init(displayID: CGDirectDisplayID, device: MTLDevice) {
+    init(displayID: CGDirectDisplayID, device: MTLDevice, window: WindowBinding? = nil) {
         self.displayID = displayID
+        self.window = window
         self.device = device
         self.queue = DispatchQueue(label: "capture.\(displayID)", qos: .userInteractive)
         super.init()
@@ -60,6 +65,17 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let cfg = SCStreamConfiguration()
         cfg.width = pixelW
         cfg.height = pixelH
+        var windowApp: SCRunningApplication?
+        if let window {
+            let bounds = CGDisplayBounds(displayID)
+            let area = await MainActor.run { WindowPlacer.contentRect(display: displayID) }
+            let scale = bounds.width > 0 ? Double(pixelW) / bounds.width : 2
+            cfg.sourceRect = CGRect(x: area.minX - bounds.minX, y: area.minY - bounds.minY, width: area.width, height: area.height)
+            cfg.width = Int((area.width * scale).rounded())
+            cfg.height = Int((area.height * scale).rounded())
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            windowApp = content.applications.first { $0.bundleIdentifier == window.bundleID }
+        }
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
@@ -69,14 +85,14 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // Leave out our own windows (the Virtual Glasses viewer, the glasses view) — otherwise capturing the
         // screen they sit on shows them inside themselves.
-        let filter = ownApp.map { SCContentFilter(display: scDisplay, excludingApplications: [$0], exceptingWindows: []) }
+        let filter = windowApp.map { SCContentFilter(display: scDisplay, including: [$0], exceptingWindows: []) } ?? ownApp.map { SCContentFilter(display: scDisplay, excludingApplications: [$0], exceptingWindows: []) }
             ?? SCContentFilter(display: scDisplay, excludingWindows: [])
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
         stream = s
         isRunning = true
-        Log.info("capture", "started display \(displayID) at \(pixelW)x\(pixelH)")
+        Log.info("capture", "started display \(displayID) at \(cfg.width)x\(cfg.height)" + (window.map { " (only \($0.appName)'s window)" } ?? ""))
     }
 
     func stop() async {

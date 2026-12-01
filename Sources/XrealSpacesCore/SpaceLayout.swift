@@ -380,3 +380,51 @@ public enum LayoutSnap {
         return out
     }
 }
+
+// MARK: No overlaps
+
+public extension LayoutSnap {
+    /// Panels may touch (edge to edge) but never overlap by more than this (degrees).
+    static let overlapTolerance = 0.5
+
+    /// Whether two items cover the same part of the space (angular boxes; touching edges don't count).
+    static func overlaps(_ a: ScreenPlacement, _ b: ScreenPlacement, aspect: (ScreenPlacement) -> Double) -> Bool {
+        let dYaw = abs(wrap(a.yaw - b.yaw)), dPitch = abs(a.pitch - b.pitch)
+        let ha = a.heightDegrees(aspect: aspect(a)) / 2, hb = b.heightDegrees(aspect: aspect(b)) / 2
+        return dYaw < halfYaw(a) + halfYaw(b) - overlapTolerance && dPitch < ha + hb - overlapTolerance
+    }
+
+    static func isFree(_ s: ScreenPlacement, among others: [ScreenPlacement], aspect: (ScreenPlacement) -> Double) -> Bool {
+        !others.contains { $0.id != s.id && overlaps(s, $0, aspect: aspect) }
+    }
+
+    /// `s` if it overlaps nothing, else the nearest spot that doesn't: edge to edge beside, above or below
+    /// the others (corners included). Nil if nothing within reach is free.
+    static func nearestFree(_ s: ScreenPlacement, among others: [ScreenPlacement], aspect: (ScreenPlacement) -> Double) -> ScreenPlacement? {
+        let others = others.filter { $0.id != s.id }
+        if isFree(s, among: others, aspect: aspect) { return s }
+        let hh = s.heightDegrees(aspect: aspect(s)) / 2
+        var pitches = [s.pitch]
+        for o in others {
+            let oh = o.heightDegrees(aspect: aspect(o)) / 2
+            pitches += [o.pitch, o.pitch + oh + gap + hh, o.pitch - oh - gap - hh, o.pitch + oh - hh, o.pitch - oh + hh]
+        }
+        var best: (d: Double, p: ScreenPlacement)?
+        for pitch in pitches where abs(pitch) <= 60 {
+            var probe = s
+            probe.pitch = pitch
+            let hs = halfYaw(probe)
+            var yaws = [s.yaw]
+            for o in others {
+                let ho = halfYaw(o), dw = (s.widthDegrees - o.widthDegrees) / 2
+                yaws += [o.yaw, o.yaw + ho + gap + hs, o.yaw - ho - gap - hs, o.yaw - dw, o.yaw + dw]
+            }
+            for yaw in yaws {
+                probe.yaw = yaw
+                let d = hypot(wrap(yaw - s.yaw), pitch - s.pitch)
+                if d < (best?.d ?? .infinity), isFree(probe, among: others, aspect: aspect) { best = (d, probe) }
+            }
+        }
+        return best?.p
+    }
+}

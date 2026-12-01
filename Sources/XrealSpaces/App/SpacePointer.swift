@@ -17,10 +17,14 @@ final class SpacePointer {
     private let space: SpaceController
     /// Real display that shows a screen source.
     var displayFor: (ScreenSource) -> CGDirectDisplayID? = { _ in nil }
+    /// The part of an item's display that is shown (a window item: below the display's menu bar).
+    var shownRect: (ScreenPlacement, CGDirectDisplayID) -> CGRect = { _, id in CGDisplayBounds(id) }
     var glassesDisplay: () -> CGDirectDisplayID? = { nil }
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
     var setGuardEnabled: (Bool) -> Void = { _ in }
+    /// A Mac window dragged hard past an outer edge: the app makes it (or finds it as) an item and carries it.
+    var onTearOut: (PickerWindow) -> Void = { _ in }
     /// Where the head points (yaw, pitch degrees), for placing the toolbar.
     var gaze: () -> (yaw: Double, pitch: Double) = { (0, 0) }
 
@@ -36,6 +40,10 @@ final class SpacePointer {
     private var pending: (dir: (yaw: Double, pitch: Double), hit: SpaceHit)?
     /// Mouse events to ignore after entering: the warp onto the glasses' display arrives as one huge delta.
     private var settle = 0
+    /// The window under a press on the Mac (and where it was): if it moves, the press is dragging it.
+    private var pressed: (window: PickerWindow, frame: CGRect)?
+    /// The carried item was torn out with the button still held: letting go puts it down.
+    private var dropOnRelease = false
     /// The app in front before the layer (it gets the focus back if the pointer lands nowhere).
     private var previousApp: NSRunningApplication?
 
@@ -110,7 +118,19 @@ final class SpacePointer {
     /// Returns false when the event is used up (swallowed).
     private func handle(type: CGEventType, dx: Double, dy: Double, key: Int?) -> Bool {
         if !active {
-            if type == .mouseMoved { detectPush(dx: dx, dy: dy) }
+            switch type {
+            case .mouseMoved: detectPush(dx: dx, dy: dy)
+            case .leftMouseDown:
+                pressed = CGEvent(source: nil).flatMap { WindowPlacer.window(at: $0.location) }
+                    .flatMap { w in WindowPlacer.bounds(of: w.windowID).map { (w, $0) } }
+            case .leftMouseDragged:
+                // Dragging a window (it moves with the pointer) hard past an outer edge tears it out.
+                if let p = pressed, let now = WindowPlacer.bounds(of: p.window.windowID), now.origin != p.frame.origin {
+                    detectPush(dx: dx, dy: dy, tearing: p.window)
+                }
+            case .leftMouseUp: pressed = nil; push = 0
+            default: break
+            }
             return true
         }
         switch type {
@@ -130,8 +150,10 @@ final class SpacePointer {
             }
             space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
         case .leftMouseDown:
+            if space.carrying { space.drop(); dropOnRelease = false; return false }   // a click puts it down
             if case .content = space.hover { pending = (dir, space.hover) } else { _ = space.pointerDown() }
         case .leftMouseUp:
+            if dropOnRelease { dropOnRelease = false; space.drop(); return false }
             if let p = pending, case .content(let id, let uv) = p.hit {
                 pending = nil
                 exit(into: (id, uv))                                   // a click on a window: back in
@@ -146,37 +168,58 @@ final class SpacePointer {
     // MARK: Rising out at an outer edge
 
     /// The pointer pushing past an edge of an item's display that has no neighbour.
-    private func detectPush(dx: Double, dy: Double) {
-        guard let loc = CGEvent(source: nil)?.location else { return }
+    private func detectPush(dx: Double, dy: Double, tearing window: PickerWindow? = nil) {
+        guard var loc = CGEvent(source: nil)?.location else { return }
         // Crossed onto the glasses' own display (parked left of everything): that was a push left.
         if let g = glassesDisplay(), CGDisplayBounds(g).contains(loc) {
-            accumulate(side: 0, amount: abs(dx) + 8, at: loc)
+            accumulate(side: 0, amount: abs(dx) + 8, at: loc, tearing: window)
             return
         }
-        guard let (_, b) = itemDisplay(containing: loc) else { push = 0; return }
+        guard let (_, d, b) = itemDisplay(containing: loc) else { push = 0; return }
+        if loc.y < b.minY {
+            // In a window display's menu bar, which isn't shown: up onto the display above, or back down.
+            if dy < 0, hasNeighbor(d, side: 2) {
+                CGWarpMouseCursorPosition(CGPoint(x: loc.x, y: d.minY - 2))
+            } else {
+                loc.y = b.minY
+                CGWarpMouseCursorPosition(loc)
+            }
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
         let atLeft = loc.x <= b.minX + 1, atRight = loc.x >= b.maxX - 1, atTop = loc.y <= b.minY + 1, atBottom = loc.y >= b.maxY - 1
         var side = -1, amount = 0.0
-        if atLeft, dx < 0, !hasNeighbor(b, side: 0) { side = 0; amount = -dx }
-        else if atRight, dx > 0, !hasNeighbor(b, side: 1) { side = 1; amount = dx }
-        else if atTop, dy < 0, !hasNeighbor(b, side: 2) { side = 2; amount = -dy }
-        else if atBottom, dy > 0, !hasNeighbor(b, side: 3) { side = 3; amount = dy }
+        if atLeft, dx < 0, !hasNeighbor(d, side: 0) { side = 0; amount = -dx }
+        else if atRight, dx > 0, !hasNeighbor(d, side: 1) { side = 1; amount = dx }
+        else if atTop, dy < 0, !hasNeighbor(d, side: 2) { side = 2; amount = -dy }
+        else if atBottom, dy > 0, !hasNeighbor(d, side: 3) { side = 3; amount = dy }
         guard side >= 0 else { push = 0; return }
-        accumulate(side: side, amount: amount, at: loc)
+        accumulate(side: side, amount: amount, at: loc, tearing: window)
     }
 
-    private func accumulate(side: Int, amount: Double, at loc: CGPoint) {
+    private func accumulate(side: Int, amount: Double, at loc: CGPoint, tearing window: PickerWindow?) {
         if side != pushSide { push = 0; pushSide = side }
         push += amount
         guard push > Self.pushToEnter else { return }
         push = 0
+        guard let window else { enter(from: loc); return }
+        // End the Mac's own window drag first (the app sees the button go up), then carry the window.
+        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left) {
+            up.post(tap: .cgAnnotatedSessionEventTap)
+        }
+        pressed = nil
         enter(from: loc)
+        guard active else { return }
+        Log.info("pointer", "tore out \(window.binding.appName) — \(window.binding.title)")
+        onTearOut(window)
+        dropOnRelease = space.carrying
     }
 
-    private func itemDisplay(containing p: CGPoint) -> (ScreenPlacement, CGRect)? {
+    /// The item whose display holds `p`: its display bounds and the part of it that is shown.
+    private func itemDisplay(containing p: CGPoint) -> (ScreenPlacement, CGRect, CGRect)? {
         for s in space.layout.screens {
             guard let id = displayFor(s.source) else { continue }
             let b = CGDisplayBounds(id)
-            if p.x >= b.minX, p.x <= b.maxX, p.y >= b.minY, p.y <= b.maxY { return (s, b) }
+            if p.x >= b.minX, p.x <= b.maxX, p.y >= b.minY, p.y <= b.maxY { return (s, b, shownRect(s, id)) }
         }
         return nil
     }
@@ -203,7 +246,7 @@ final class SpacePointer {
     private func enter(from loc: CGPoint) {
         guard !active, let gid = glassesDisplay(), CGDisplayIsInMirrorSet(gid) == 0, glassesWindow() != nil else { return }
         dir = gaze()
-        if let (s, b) = itemDisplay(containing: loc) ?? nearestItemDisplay(to: loc) {
+        if let (s, b) = itemDisplay(containing: loc).map({ ($0.0, $0.2) }) ?? nearestItemDisplay(to: loc) {
             let a = space.aspect(s)
             let hw = s.widthDegrees / 2, hh = s.heightDegrees(aspect: a) / 2
             let u = Double(min(max((loc.x - b.minX) / b.width, 0), 1)), v = Double(min(max((loc.y - b.minY) / b.height, 0), 1))
@@ -237,7 +280,7 @@ final class SpacePointer {
     }
 
     private func nearestItemDisplay(to p: CGPoint) -> (ScreenPlacement, CGRect)? {
-        space.layout.screens.compactMap { s -> (ScreenPlacement, CGRect)? in displayFor(s.source).map { (s, CGDisplayBounds($0)) } }
+        space.layout.screens.compactMap { s -> (ScreenPlacement, CGRect)? in displayFor(s.source).map { (s, shownRect(s, $0)) } }
             .min { hypot($0.1.midX - p.x, $0.1.midY - p.y) < hypot($1.1.midX - p.x, $1.1.midY - p.y) }
     }
 
@@ -246,6 +289,7 @@ final class SpacePointer {
         guard active else { return }
         active = false
         pending = nil
+        dropOnRelease = false
         CGAssociateMouseAndMouseCursorPosition(1)
         NSCursor.unhide()
         CursorVisibility.show()
@@ -263,7 +307,7 @@ final class SpacePointer {
         glassesWindow()?.ignoresMouseEvents = true
         setGuardEnabled(true)
         if let (s, uv) = landing, let id = displayFor(s.source) {
-            let b = CGDisplayBounds(id)
+            let b = shownRect(s, id)
             let p = CGPoint(x: b.minX + CGFloat(min(max(uv.x, 0.002), 0.998)) * b.width,
                             y: b.minY + CGFloat(min(max(uv.y, 0.002), 0.998)) * b.height)
             CGWarpMouseCursorPosition(p)

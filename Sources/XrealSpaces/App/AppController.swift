@@ -24,6 +24,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private lazy var spacePointer: SpacePointer = {
         let p = SpacePointer(space: space)
         p.displayFor = { [weak self] src in self?.displayID(for: src) }
+        p.onTearOut = { [weak self] w in self?.addWindowItem(w) }
+        p.shownRect = { s, id in s.window != nil ? WindowPlacer.contentRect(display: id) : CGDisplayBounds(id) }
         p.glassesDisplay = { [weak self] in self?.glassesTarget() }
         p.glassesWindow = { [weak self] in self?.glassesWindow }
         p.setGuardEnabled = { [weak self] on in self?.cursorGuard.paused = !on }
@@ -342,7 +344,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private func restartCaptures() {
         let old = captures
         let sources = (screensWanted ? [mirrorSourceID()].compactMap { $0 } : []) + displays.displayIDs
-        captures = sources.map { DisplayCapture(displayID: $0, device: device) }
+        let windowOf: [CGDirectDisplayID: WindowBinding] = Dictionary(space.layout.screens.compactMap { s in
+            guard let w = s.window, let id = displayID(for: s.source) else { return nil }
+            return (id, w)
+        }, uniquingKeysWith: { a, _ in a })
+        captures = sources.map { DisplayCapture(displayID: $0, device: device, window: windowOf[$0]) }
         publishSourceSnapshot()
         let new = captures
         let fps = settings.refreshRate
@@ -1023,19 +1029,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private func arrangeAction(_ action: ArrangeUI.Action) {
         switch action {
         case .addWindow(let w):
-            // A virtual display shaped like the window (points, HiDPI), and the window pinned onto it.
-            let width = max(800, min(3840, Int(w.size.width) / 2 * 2)), height = max(500, min(2160, Int(w.size.height) / 2 * 2))
-            let item = ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0,
-                                       resolution: VirtualResolution(width: width, height: height), window: w.binding)
-            space.add(item)
-            let id = space.layout.screens.last?.id
-            Log.info("space", "added \(w.binding.appName) — \(w.binding.title) (\(width)x\(height))")
-            // Pin once its display exists.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                if let id { self?.windowPlacer.pin(item: id, window: w) }
-            }
+            addWindowItem(w)
         case .addScreen:
             space.add(ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0, resolution: .landscape1080))
+            if let id = space.layout.screens.last?.id { space.carry(id) }
         case .nextTemplate:
             let all = SpaceTemplate.builtIn
             let next = all[((all.firstIndex { $0.name == space.template.name } ?? -1) + 1) % all.count]
@@ -1045,6 +1042,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             space.arrangeInTemplate()
         case .recenter:
             tracker.recenter()
+        }
+    }
+
+    /// A window as its own item (its own virtual display), riding on the dot until it is put down. A window
+    /// already in the space is just picked up.
+    private func addWindowItem(_ w: PickerWindow) {
+        if let existing = space.layout.screens.first(where: { $0.window == w.binding }) {
+            space.carry(existing.id)
+            return
+        }
+        // A virtual display shaped like the window (points, HiDPI), and the window pinned onto it.
+        // Room above the window for the display's own menu bar (cropped away: only the window is shown).
+        let inset = Int(WindowPlacer.estimatedTopInset)
+        let width = max(800, min(3840, Int(w.size.width) / 2 * 2)), height = max(500, min(2160, (Int(w.size.height) + inset) / 2 * 2))
+        let item = ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0,
+                           resolution: VirtualResolution(width: width, height: height), window: w.binding)
+        space.add(item)
+        let id = space.layout.screens.last?.id
+        if let id { space.carry(id) }                   // it rides on the dot until you click a spot
+        Log.info("space", "added \(w.binding.appName) — \(w.binding.title) (\(width)x\(height))")
+        // Pin once its display exists.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if let id { self?.windowPlacer.pin(item: id, window: w) }
         }
     }
 

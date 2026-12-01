@@ -18,6 +18,10 @@ final class SpaceController {
     // Interaction state.
     private(set) var hover: SpaceHit = .none
     private var drag: ScreenDrag?
+    /// Where the dragged item last was without overlapping anything (it never ends up on top of another).
+    private var lastLegal: ScreenPlacement?
+    /// A just-added item rides on the dot until a click puts it down.
+    private(set) var carrying = false
     private(set) var cursor: (yaw: Double, pitch: Double)?
     var alwaysShowHandles = false
     var seeThroughEnabled = true
@@ -80,8 +84,11 @@ final class SpaceController {
         let preset = Self.onSphere(preset)
         let structural = preset.virtualCount != layout.virtualCount || preset.hasMain != layout.hasMain
             || (0..<preset.virtualCount).contains { preset.resolution(ofVirtual: $0) != layout.resolution(ofVirtual: $0) }
+            || Self.windows(preset) != Self.windows(layout)
         layout = preset
         drag = nil
+        carrying = false
+        lastLegal = nil
         hover = .none
         publish()
         onLayoutChanged?(layout, structural)
@@ -107,7 +114,16 @@ final class SpaceController {
         publish()
     }
 
+    /// Which virtual display shows which window (a change restarts the captures: windows are cropped).
+    private static func windows(_ l: SpaceLayoutPreset) -> [String] {
+        l.screens.compactMap { s in
+            guard case .virtual(let i) = s.source, let w = s.window else { return nil }
+            return "\(i) \(w.bundleID) \(w.title)"
+        }.sorted()
+    }
+
     func endArranging() {
+        if carrying { drop() }
         if drag != nil { pointerUp() }
         arranging = false
         ui?.close()
@@ -117,11 +133,16 @@ final class SpaceController {
         publish()
     }
 
-    /// Adds an item in the template's next free slot (or straight ahead).
+    /// Adds an item in the template's nearest empty slot, else the nearest empty spot beside the others.
     func add(_ item: ScreenPlacement) {
         var p = item
         p.distance = sphereRadius
-        if let i = template.freeSlot(among: layout.screens) { p = template.place(p, inSlot: i, aspect: aspect(p)) }
+        if let i = template.openSlots(among: layout.screens, aspect: aspect).first {
+            p = template.place(p, inSlot: i, aspect: aspect(p))
+        } else {
+            p.yaw = 0; p.pitch = 0; p.slot = nil
+            p = LayoutSnap.nearestFree(p, among: layout.screens, aspect: aspect) ?? p
+        }
         var l = layout
         l.screens.append(p)
         setLayout(l)
@@ -137,6 +158,28 @@ final class SpaceController {
             l.screens[i] = template.place(l.screens[i], inSlot: slot, aspect: aspect(l.screens[i]))
         }
         setLayout(l)
+    }
+
+    /// Picks up an item: it follows the dot (never over another item) until `drop()`.
+    func carry(_ id: UUID) {
+        guard arranging, let c = cursor, var s = layout.screens.first(where: { $0.id == id }) else { return }
+        s.yaw = c.yaw; s.pitch = c.pitch; s.slot = nil
+        s = LayoutSnap.nearestFree(s, among: layout.screens, aspect: aspect) ?? s
+        updateScreen(s)
+        guard let d = ScreenDrag(hit: .moveHandle(screen: id), screens: layout.screens, cursorYaw: s.yaw, cursorPitch: s.pitch) else { return }
+        drag = d
+        lastLegal = s
+        carrying = true
+        uiHover = nil
+        ui?.setHover(nil)
+        pointer(ray: SpaceGeometry.ray(yaw: c.yaw, pitch: c.pitch))
+    }
+
+    /// Puts the carried item down where it is.
+    func drop() {
+        guard carrying else { return }
+        carrying = false
+        pointerUp()
     }
 
     func remove(_ id: UUID) {
@@ -159,13 +202,21 @@ final class SpaceController {
                 var moved = d.apply(cursorYaw: a.yaw, cursorPitch: a.pitch, aspect: aspect(s), wholeDegrees: gridPlacement)
                 moved.slot = nil
                 dropSlot = nil
+                let others = layout.screens.filter { $0.id != s.id }
                 if d.kind == .move, arranging, let i = template.slot(at: a.yaw, pitch: a.pitch),
-                   !layout.screens.contains(where: { $0.id != s.id && $0.slot == i }) {
-                    dropSlot = i                                   // over a free slot: it drops in there
+                   template.openSlots(among: layout.screens, aspect: aspect, ignoring: s.id).contains(i) {
+                    dropSlot = i                                   // over an empty slot: it drops in there
                     moved = template.place(moved, inSlot: i, aspect: aspect(s))
                 } else if gridPlacement, d.kind == .move {
-                    moved = LayoutSnap.snapMove(moved, others: layout.screens.filter { $0.id != s.id }, aspect: aspect)
+                    moved = LayoutSnap.snapMove(moved, others: others, aspect: aspect)
                 }
+                // Never on top of another item: a move slides to the nearest empty spot, a resize stops.
+                if !LayoutSnap.isFree(moved, among: others, aspect: aspect) {
+                    let slid = d.kind == .move ? LayoutSnap.nearestFree(moved, among: others, aspect: aspect) : nil
+                    moved = slid ?? lastLegal ?? s
+                    dropSlot = nil
+                }
+                lastLegal = moved
                 updateScreen(moved)
             }
             return hover
@@ -197,6 +248,7 @@ final class SpaceController {
         if arranging, case .content(let id, _) = hover { hit = .moveHandle(screen: id) }
         guard let c = cursor, let d = ScreenDrag(hit: hit, screens: layout.screens, cursorYaw: c.yaw, cursorPitch: c.pitch) else { return false }
         drag = d
+        lastLegal = layout.screens.first { $0.id == d.screen }
         // Bring the dragged screen to the front (drawn last, wins hit tests).
         if let i = layout.screens.firstIndex(where: { $0.id == d.screen }) {
             let s = layout.screens.remove(at: i)
@@ -207,8 +259,9 @@ final class SpaceController {
     }
 
     func pointerUp() {
-        guard drag != nil else { return }
+        guard drag != nil, !carrying else { return }
         drag = nil
+        lastLegal = nil
         dropSlot = nil
         publish()
         onLayoutChanged?(layout, false)
@@ -286,8 +339,9 @@ final class SpaceController {
     /// The arrange layer's visionOS-style chrome: slot ghosts while dragging, and per item a window bar,
     /// close button and corner arcs (brighter when hovered or dragged).
     private func buildChrome(into s: inout SceneState) {
-        if drag != nil, arranging {
-            for (i, slot) in template.slots.enumerated() {
+        if let d = drag, arranging {
+            let open = Set(template.openSlots(among: layout.screens, aspect: aspect, ignoring: d.screen))
+            for (i, slot) in template.slots.enumerated() where open.contains(i) {
                 let p = ScreenPlacement(source: .mainDisplay, yaw: slot.yaw, pitch: slot.pitch, distance: sphereRadius * 1.002,
                                         widthDegrees: slot.widthDegrees, curvature: 0)
                 let lit = i == dropSlot

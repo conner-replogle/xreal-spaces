@@ -944,6 +944,20 @@ import simd
         #expect(o[1]!.x == 1728)                                            // touching the MacBook's right edge
         #expect(o[2]!.y + 1080 == o[0]!.y)                                  // directly above, touching
     }
+
+    @Test func aloneInARowItSitsUnderItsColumn() {
+        // Centre-left and centre in the middle row, one item bottom-left: it goes under centre-left.
+        let o = SpatialArrangement.plan([item(0, -38, 0), item(1, 0, 0), item(2, -38, -22)], anchorKey: 1)
+        #expect(o[0] == CGPoint(x: -1920, y: 0))
+        #expect(o[2] == CGPoint(x: -1920, y: 1080))
+    }
+
+    @Test func rowsLineUpThroughTheirNeighbours() {
+        // Top-right only, a middle row centre + right, bottom-right only: both line up under/over the right.
+        let o = SpatialArrangement.plan([item(0, 0, 0), item(1, 38, 0), item(2, 38, 22), item(3, 38, -22)], anchorKey: 0)
+        #expect(o[2] == CGPoint(x: 1920, y: -1080))
+        #expect(o[3] == CGPoint(x: 1920, y: 1080))
+    }
 }
 
 
@@ -966,5 +980,40 @@ import simd
             let a = centre.surfacePoint(dx: dx, dy: v), b = above.surfacePoint(dx: dx, dy: -v)
             #expect(simd_distance(a, b) < 1e-3, "top edge at dx \(dx): \(simd_distance(a, b)) m apart")
         }
+    }
+}
+
+/// Items never end up on top of one another.
+@Suite struct NoOverlapTests {
+    let aspect: (ScreenPlacement) -> Double = { _ in 9.0 / 16 }
+    func panel(_ yaw: Double, _ pitch: Double, width: Double = 36) -> ScreenPlacement {
+        ScreenPlacement(source: .virtual(0), yaw: yaw, pitch: pitch, distance: 1.5, widthDegrees: width, curvature: 0)
+    }
+
+    @Test func neighboursInTheGridDontOverlap() {
+        let t = SpaceTemplate.grid3x3
+        let a = t.place(panel(0, 0), inSlot: 4, aspect: 9.0 / 16), b = t.place(panel(0, 0), inSlot: 5, aspect: 9.0 / 16)
+        #expect(!LayoutSnap.overlaps(a, b, aspect: aspect))
+        #expect(LayoutSnap.overlaps(a, panel(10, 5), aspect: aspect))
+    }
+
+    @Test func untaggedItemsStillFillTheirSlot() {
+        // A screen sitting in the centre without a slot tag: the centre is not offered as empty.
+        let t = SpaceTemplate.grid3x3
+        var centre = t.place(panel(0, 0), inSlot: 4, aspect: 9.0 / 16)
+        centre.slot = nil
+        let open = t.openSlots(among: [centre], aspect: aspect)
+        #expect(!open.contains(4))
+        #expect(open.count == 8)
+        #expect([3, 5].contains(open.first!))                    // beside it at eye level first
+    }
+
+    @Test func aMoveOntoAnotherSlidesToTheNearestEmptySpot() {
+        let t = SpaceTemplate.grid3x3
+        let centre = t.place(panel(0, 0), inSlot: 4, aspect: 9.0 / 16)
+        let moved = panel(20, 0)
+        let slid = LayoutSnap.nearestFree(moved, among: [centre], aspect: aspect)!
+        #expect(!LayoutSnap.overlaps(slid, centre, aspect: aspect))
+        #expect(abs(slid.yaw - t.slots[5].yaw) < 0.01)            // pushed out to the right, edge to edge
     }
 }

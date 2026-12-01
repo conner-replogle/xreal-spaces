@@ -99,6 +99,18 @@ public struct SpaceTemplate: Codable, Equatable, Identifiable, Sendable {
         func cost(_ i: Int) -> Double { hypot(slots[i].yaw, slots[i].pitch * 3) }
         return slots.indices.filter { !used.contains($0) }.min { cost($0) < cost($1) }
     }
+
+    /// Slots nothing in `items` covers (by where the items actually are, not their slot tags), nearest
+    /// straight ahead first, eye-level row first. `ignoring` leaves one item out (the one being moved).
+    public func openSlots(among items: [ScreenPlacement], aspect: (ScreenPlacement) -> Double, ignoring: UUID? = nil) -> [Int] {
+        let others = items.filter { $0.id != ignoring }
+        func cost(_ i: Int) -> Double { hypot(slots[i].yaw, slots[i].pitch * 3) }
+        return slots.indices.filter { i in
+            let s = slots[i]
+            let probe = ScreenPlacement(source: .mainDisplay, yaw: s.yaw, pitch: s.pitch, widthDegrees: s.widthDegrees, curvature: 0)
+            return LayoutSnap.isFree(probe, among: others, aspect: { $0.id == probe.id ? 9.0 / 16 : aspect($0) })
+        }.sorted { cost($0) < cost($1) }
+    }
 }
 
 /// Flat-panel geometry: a flat screen spanning `widthDegrees` across is 2R·tan(w/2) wide and aspect times
