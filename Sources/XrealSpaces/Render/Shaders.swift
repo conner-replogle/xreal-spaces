@@ -4,7 +4,7 @@ let shaderSource = """
 using namespace metal;
 
 struct Vertex { float4 position; float2 uv; };
-struct Uniforms { float4x4 mvp; float4 tint; float edgeSoftness; int hasTexture; };
+struct Uniforms { float4x4 mvp; float4 tint; float radius; float aspect; int hasTexture; int pad; };
 struct VOut { float4 position [[position]]; float2 uv; };
 
 vertex VOut screen_vertex(const device Vertex *verts [[buffer(0)]],
@@ -30,11 +30,19 @@ fragment float4 screen_fragment(VOut in [[stage_in]],
         float line = step(0.47, max(g.x, g.y));
         c = mix(float4(0.08, 0.09, 0.12, 1), float4(0.3, 0.35, 0.45, 1), line);
     }
-    // Thin bright border so screen edges are easy to see on additive displays.
-    float2 e = min(in.uv, 1 - in.uv);
-    float border = 1 - smoothstep(0.0, u.edgeSoftness, min(e.x, e.y));
-    c.rgb = mix(c.rgb, float3(0.35, 0.55, 0.9), border * 0.6);
-    return float4(c.rgb * u.tint.rgb * u.tint.a, 1);
+    // Rounded corners with an anti-aliased edge (signed distance in screen-width units, smoothed over one
+    // pixel via derivatives), and a faint light rim so dark content still has a visible edge on the glasses.
+    float2 p = (in.uv - 0.5) * float2(1.0, u.aspect);
+    float2 halfSize = float2(0.5, 0.5 * u.aspect);
+    float r = u.radius;
+    float2 q = abs(p) - halfSize + r;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;      // < 0 inside
+    float aa = max(fwidth(d), 1e-5);
+    float mask = 1.0 - smoothstep(-aa, aa, d);
+    float rim = (1.0 - smoothstep(0.0, 1.5 * aa, abs(d + 1.2 * aa))) * 0.22;
+    c.rgb = c.rgb + rim;
+    float a = mask * u.tint.a;
+    return float4(c.rgb * u.tint.rgb * a, a);                         // premultiplied
 }
 
 // Flat-coloured overlays: handles, pointer, room grid.

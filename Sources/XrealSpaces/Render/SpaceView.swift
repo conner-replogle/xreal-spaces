@@ -89,6 +89,10 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     /// Called (main thread) every 5 s with (mean present delay, max, late-frame count).
     var onPresentStats: ((_ meanMs: Double, _ maxMs: Double, _ late: Int) -> Void)?
 
+    static let samples = 4
+    /// Screen corner radius as a fraction of its width (visionOS-like soft corners).
+    static let cornerRadius: Float = 0.018
+    private var msaa: MTLTexture?
     private var frameCounter = 0
     private var statsStart = CACurrentMediaTime()
     private var cpuAccum = 0.0
@@ -102,11 +106,18 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         desc.vertexFunction = lib.makeFunction(name: "screen_vertex")
         desc.fragmentFunction = lib.makeFunction(name: "screen_fragment")
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        desc.rasterSampleCount = Self.samples
+        desc.colorAttachments[0].isBlendingEnabled = true          // premultiplied: rounded, anti-aliased edges
+        desc.colorAttachments[0].sourceRGBBlendFactor = .one
+        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         pipeline = try device.makeRenderPipelineState(descriptor: desc)
         let sd = MTLRenderPipelineDescriptor()
         sd.vertexFunction = lib.makeFunction(name: "solid_vertex")
         sd.fragmentFunction = lib.makeFunction(name: "solid_fragment")
         sd.colorAttachments[0].pixelFormat = .bgra8Unorm
+        sd.rasterSampleCount = Self.samples
         sd.colorAttachments[0].isBlendingEnabled = true
         sd.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
         sd.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
@@ -256,9 +267,20 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         let anchored = viewProj * simd_float4x4(simd_quatf(vector: SIMD4<Float>(scene.anchorRotation.vector)))
 
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
+        // 4× multisampling, resolved into the drawable: smooth edges on every shape and line.
+        let w = drawable.texture.width, h = drawable.texture.height
+        if msaa == nil || msaa!.width != w || msaa!.height != h {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+            d.textureType = .type2DMultisample
+            d.sampleCount = Self.samples
+            d.usage = .renderTarget
+            d.storageMode = .private
+            msaa = device.makeTexture(descriptor: d)
+        }
+        pass.colorAttachments[0].texture = msaa
+        pass.colorAttachments[0].resolveTexture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].storeAction = .multisampleResolve
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)  // black = transparent on the glasses
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { inflight.signal(); return }
 
@@ -292,7 +314,8 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
                     if let b = makeBuffer(mesh) { meshCache[s.placement.id] = (key, b, mesh.count) }
                 }
                 guard let m = meshCache[s.placement.id] else { continue }
-                var u = Uniforms(mvp: anchored, tint: SIMD4(1, 1, 1, s.alpha), edgeSoftness: 0.004, hasTexture: tex == nil ? 0 : 1)
+                var u = Uniforms(mvp: anchored, tint: SIMD4(1, 1, 1, s.alpha), radius: Self.cornerRadius, aspect: Float(a),
+                                 hasTexture: tex == nil ? 0 : 1)
                 enc.setVertexBuffer(m.buffer, offset: 0, index: 0)
                 enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
                 enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
@@ -414,6 +437,9 @@ protocol SpaceViewInputDelegate: AnyObject {
 struct Uniforms {
     var mvp: simd_float4x4
     var tint: SIMD4<Float>
-    var edgeSoftness: Float
+    /// Corner radius as a fraction of the screen's width; content aspect (height / width).
+    var radius: Float
+    var aspect: Float
     var hasTexture: Int32
+    var pad: Int32 = 0
 }
