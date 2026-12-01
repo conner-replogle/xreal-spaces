@@ -74,6 +74,14 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         view.autoresizingMask = [.width, .height]
         view.sceneProvider = { [weak self] t in self?.scene(at: t) ?? SceneState() }
         view.poseProvider = { [tracker] t in tracker.pose(at: t + 0.02).predicted }
+        if CommandLine.arguments.contains("--host-render-selftest") {
+            // Draws host render's frame record into the viewer too, and checks it reads back exactly.
+            let counter = FrameCounter()
+            view.hostRecord = { q, width in
+                HostRender.recordRow(HostRender.xyzw(q), tanX: 0.3855, tanY: 0.2409, poseNs: 0, frame: counter.next(), named: true, width: width)
+            }
+            view.onRecordCheck = { ok, w, h in Log.info("hostrender", "viewer record check: \(ok ? "decodes exactly" : "FAILED") (\(w)x\(h))") }
+        }
         container.addSubview(view)
 
         hud.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -395,7 +403,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         let gaze = SpaceGeometry.angles(of: head.act(SIMD3(0, 0, -1)))
         lines.append(String(format: "HEAD  yaw %+6.1f°  pitch %+5.1f°   (%@)", gaze.yaw, gaze.pitch, headPopup.titleOfSelectedItem ?? ""))
         if let s = settings {
-            lines.append("MODE  \(s.outputMode == .macTracked ? "Mac-tracked 3D" : "glasses-anchored")  ·  motion \(s.motionMode.rawValue)  ·  latency \(Int(s.extraPrediction * 1000)) ms")
+            lines.append("MODE  \(["hostRender": "host render", "macTracked": "Mac-tracked 3D", "glassesAnchored": "glasses-anchored"][s.outputMode.rawValue] ?? "")  ·  motion \(s.motionMode.rawValue)  ·  latency \(Int(s.extraPrediction * 1000)) ms")
             lines.append(String(format: "      level  pitch %+.1f°  roll %+.1f°", s.levelPitch, s.levelRoll))
             lines.append("      look-to-focus \(s.lookToFocus ? "on" : "off")  ·  see-through \(s.seeThrough ? "on" : "off")\(space.isFadedOut ? "  [faded: looking down]" : "")")
         }

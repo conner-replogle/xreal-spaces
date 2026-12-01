@@ -48,6 +48,23 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     var sceneProvider: ((Double) -> SceneState)? { get { configLock.withLock { _sceneProvider } } set { configLock.withLock { _sceneProvider = newValue } } }
     /// Called on the main thread.
     var onFrameStats: ((_ fps: Double, _ cpuMs: Double) -> Void)?
+
+    /// Host render: the picture spans exactly these half-angle tangents (the glasses place each pixel at the
+    /// angle the frame's record says), and `hostRecord` gives the record row (BGRA, drawable width) for the
+    /// head orientation the frame was drawn from; it is written over the frame's top two rows.
+    private var _hostTangents: (x: Double, y: Double)?
+    private var _hostRecord: ((simd_quatd, Int) -> [UInt8]?)?
+    /// Called after a record self-check: (decoded exactly, drawable width, height).
+    var onRecordCheck: ((Bool, Int, Int) -> Void)?
+    private var recordChecks = 0
+    var hostTangents: (x: Double, y: Double)? { get { configLock.withLock { _hostTangents } } set { configLock.withLock { _hostTangents = newValue } } }
+    var hostRecord: ((simd_quatd, Int) -> [UInt8]?)? {
+        get { configLock.withLock { _hostRecord } }
+        set {
+            configLock.withLock { _hostRecord = newValue }
+            metalLayer.framebufferOnly = newValue == nil      // the record is blitted into the drawable
+        }
+    }
     /// Mouse/keyboard events forwarded to the owner (preview window interaction).
     weak var inputDelegate: SpaceViewInputDelegate?
 
@@ -120,6 +137,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         l.maximumDrawableCount = 3
         l.displaySyncEnabled = true
         l.isOpaque = true
+        l.colorspace = nil      // no colour matching: host render's record must reach the glasses as pure black/white
         return l
     }
 
@@ -185,7 +203,8 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
 
     /// Projection used by the renderer (exposed so input code can turn view points into rays).
     func projection(aspect: Double) -> simd_float4x4 {
-        Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
+        if let t = hostTangents { return Projection.perspective(fovY: 2 * atan(t.y), aspect: t.x / t.y) }
+        return Projection.perspective(fovY: Projection.verticalFOV(diagonal: diagonalFOV * .pi / 180, aspect: aspect), aspect: aspect)
     }
 
     // MARK: Rendering
@@ -318,6 +337,34 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
             }
         }
         enc.endEncoding()
+        // Host render: the pose this frame was drawn from, as the record over the top two rows.
+        if let record = configLock.withLock({ _hostRecord }), scene.cameraView == nil,
+           let row = record(head, drawable.texture.width), row.count == drawable.texture.width * 4,
+           let buf = device.makeBuffer(bytes: row + row, length: row.count * 2, options: .storageModeShared),
+           let blit = cmd.makeBlitCommandEncoder() {
+            let w = drawable.texture.width
+            blit.copy(from: buf, sourceOffset: 0, sourceBytesPerRow: w * 4, sourceBytesPerImage: w * 4 * 2,
+                      sourceSize: MTLSize(width: w, height: 2, depth: 1), to: drawable.texture,
+                      destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.endEncoding()
+            // Self-check now and then: read the drawn row back and decode it (proves our half of the path).
+            recordChecks += 1
+            if recordChecks % 600 == 10, let check = device.makeBuffer(length: w * 4, options: .storageModeShared),
+               let rb = cmd.makeBlitCommandEncoder() {
+                rb.copy(from: drawable.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 1, z: 0),
+                        sourceSize: MTLSize(width: w, height: 1, depth: 1), to: check, destinationOffset: 0,
+                        destinationBytesPerRow: w * 4, destinationBytesPerImage: w * 4)
+                rb.endEncoding()
+                let expected = row
+                cmd.addCompletedHandler { [weak self] _ in
+                    let p = check.contents().bindMemory(to: UInt8.self, capacity: w * 4)
+                    let got = (0..<w).map { p[$0 * 4 + 1] > 127 ? UInt8(1) : 0 }
+                    let want = (0..<w).map { expected[$0 * 4] > 127 ? UInt8(1) : 0 }
+                    let ok = got == want && HostRender.decode(bits: got) != nil
+                    self?.onRecordCheck?(ok, w, drawable.texture.height)
+                }
+            }
+        }
         let sem = inflight
         let blitted = !held.isEmpty
         cmd.addCompletedHandler { [weak self] cb in

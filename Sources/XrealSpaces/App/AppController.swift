@@ -51,6 +51,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     // Glasses-anchored mode.
     private var glassesModeRequestedAt: Double?
     private var glassesModeApplied: OutputMode?
+    // Host render (late warp by the glasses' X1).
+    private let hostLink = HostRenderLink()
+    private var netLog: GlassesNetLog?
+    private var hostStatsTimer: Timer?
+    private var hostEngageWork: DispatchWorkItem?
+    private var glassesFirmware: String?
+    private var firmwareAsked = 0.0
+    private var calibrationAsked = false
+    private var hostModeSetAt = 0.0
+    private var hostHeld: Bool?
+    private var hostCalibrationAskedAt = 0.0
+    private var hostModeTries = 0
+    private static let hostRenderFlag = "hostRenderEngaged"
     private var autoRecenterTimer: Timer?
     private var recenterBaseline = 0.0
     private var lastGlassesRecenter = 0.0
@@ -183,8 +196,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             }
         }
         space.onLookFocus = { [weak self] s in self?.focusScreen(s) }
-        imu.onSample = { [tracker, recorder] s, t in
+        imu.onSample = { [tracker, recorder, hostLink] s, t in
             tracker.ingest(s, hostTime: t)
+            if hostLink.isRunning {
+                let (q, ready) = tracker.latestOrientation
+                if ready { hostLink.sendPose(HostRender.xyzw(q), timestampNs: s.timestampNs) }
+            }
             recorder.record("h", t, SIMD3(Double(s.gyro.x), Double(s.gyro.y), Double(s.gyro.z)),
                             SIMD3(Double(s.accel.x), Double(s.accel.y), Double(s.accel.z)), temperature: Double(s.temperatureC))
         }
@@ -219,6 +236,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        leaveHostRender()
         spacePointer.stop()
         CursorVisibility.show()
         if glassesModeApplied == .glassesAnchored { control.setAndWait(.setUltraWide, 0) }
@@ -397,6 +415,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             retryStart()
             return
         }
+        if settings.outputMode == .hostRender, !prepareHostRender(id) { retryStart(); return }
         if glassesModeApplied != settings.outputMode, !wantWide {
             requestGlassesMode(.macTracked)   // Follow + stabilizer off (no display change needed)
         }
@@ -460,7 +479,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         windowRescuer.start()
         startWatchdog()
         if settings.outputMode == .glassesAnchored { startAutoRecenter() } else { startHeadUpdates(); spacePointer.start() }
-        if settings.outputMode == .macTracked, settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
+        if settings.outputMode == .hostRender { scheduleHostRender() }
+        if settings.outputMode.rendersFromHead, settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
             statusMessage = "Calibrating: set the glasses down for 3 seconds once"
         }
         restartCaptures()
@@ -503,6 +523,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         (glassesWindow?.contentView as? SpaceView)?.stop()
         glassesWindow?.orderOut(nil)
         glassesWindow = nil
+        leaveHostRender()
     }
 
     private func abortGlasses(_ message: String) {
@@ -566,9 +587,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         guard !imuStarted else { return }
         imuStarted = true
         imu.start()
-        control.connect { [control] ok in
+        control.connect { [control, weak self] ok in
             guard ok else { return }
-            control.get(.softwareVersion) { Log.info("control", "firmware: \($0)") }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.recoverHostRenderIfNeeded() } }
+            control.get(.softwareVersion) { [weak self] r in
+                Log.info("control", "firmware: \(r)")
+                if case .string(let v) = r { DispatchQueue.main.async { self?.glassesFirmware = v } }
+            }
         }
     }
 
@@ -589,11 +614,186 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                         control.set(.setUltraWide, 1) { Log.info("control", "UltraWide on: \($0)") }
                     }
                 }
-            case .macTracked:
+            case .macTracked, .hostRender:
                 control.set(.setUltraWide, 0) { Log.info("control", "UltraWide off: \($0)") }
                 control.set(.setSpatialMode, 1) { Log.info("control", "Follow mode: \($0)") }
                 control.set(.setStabilizer, 0) { Log.info("control", "stabilizer off: \($0)") }
             }
+        }
+    }
+
+    // MARK: Host render (the glasses' X1 late-warps what we draw)
+    //
+    // We draw every screen from our head pose into a 1920x1200@60 frame, write the pose into the frame's top
+    // two rows, and stream our head pose to the glasses' remote tracker per IMU sample. In scene mode 1 the X1
+    // turns each 32-line strip from the frame's pose to the newest head pose as it lights up, so our render
+    // latency and prediction error drop out, and screens can be anywhere: nothing ever recenters.
+
+    /// Gets the glasses ready for host render; false = not yet (the caller retries).
+    private func prepareHostRender(_ id: CGDirectDisplayID) -> Bool {
+        let now = CACurrentMediaTime()
+        // 1. Firmware: host render is known on 2.1.0+ (older firmware may not have it, and unknown messages can
+        //    hang the glasses' control port).
+        guard let firmware = glassesFirmware else {
+            if now - firmwareAsked > 3 {
+                firmwareAsked = now
+                control.connect { [weak self, control] ok in
+                    guard ok else { return }
+                    control.get(.softwareVersion) { r in
+                        let v: String = { if case .string(let v) = r { return v }; return "unknown" }()
+                        DispatchQueue.main.async { self?.glassesFirmware = v }
+                    }
+                }
+            }
+            statusMessage = "Checking the glasses' firmware…"
+            return false
+        }
+        if !HostRender.firmwareSupportsHostRender(firmware), !args.contains("--force-host-render") {
+            Log.info("hostrender", "firmware \(firmware) predates host render (needs 2.1.0+); using glasses-anchored")
+            settings.outputMode = .glassesAnchored
+            settings.save()
+            glassesModeRequestedAt = nil
+            statusMessage = "Host render needs glasses firmware 2.1.0+ (you have \(firmware)). Update in the XREAL app; using Glasses-anchored for now."
+            return false
+        }
+        // 2. The displays' real field of view, from the factory calibration (once).
+        if settings.hostRenderTanX == nil {
+            if !calibrationAsked {
+                calibrationAsked = true
+                hostCalibrationAskedAt = now
+                control.connect { [weak self, control] ok in
+                    guard ok else { return }
+                    control.get(.config) { r in
+                        var t: Double?
+                        if case .string(let json) = r { t = HostRender.tanX(fromCalibration: Data(json.utf8)) }
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            if let t {
+                                self.settings.hostRenderTanX = t
+                                self.settings.save()
+                                Log.info("hostrender", String(format: "factory calibration: displays %.1f° wide (tan %.4f)", 2 * atan(t) * 180 / .pi, t))
+                            } else {
+                                Log.info("hostrender", "no display calibration from the glasses; using \(HostRender.defaultTanX)")
+                            }
+                        }
+                    }
+                }
+            }
+            if now - hostCalibrationAskedAt < 4 { statusMessage = "Reading the glasses' calibration…"; return false }
+        }
+        // 3. 1920x1200, unscaled, at 60 Hz (host render takes 60 or 72 Hz only).
+        if !GlassesLink.runs(id, width: 1920, height: 1200, hz: 60) {
+            if now - hostModeSetAt > 4 {
+                hostModeSetAt = now
+                hostModeTries += 1
+                let result = GlassesLink.setMode(id, width: 1920, height: 1200, hz: 60)
+                Log.info("hostrender", "glasses display: \(result)")
+                if hostModeTries > 4 {
+                    hostModeTries = 0
+                    abortGlasses("The glasses don't offer 1920x1200 at 60 Hz (\(result))")
+                    return false
+                }
+            }
+            statusMessage = "Setting the glasses to 1920x1200 at 60 Hz…"
+            return false
+        }
+        hostModeTries = 0
+        return true
+    }
+
+    /// Host render goes on once the frames carry their records.
+    private func scheduleHostRender() {
+        hostEngageWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.engageHostRender() }
+        hostEngageWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: w)
+    }
+
+    private func engageHostRender() {
+        guard glassesWindow != nil, settings.outputMode == .hostRender, !hostLink.isRunning else { return }
+        UserDefaults.standard.set(true, forKey: Self.hostRenderFlag)      // undone next launch if we die
+        hostHeld = nil
+        let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let log = GlassesNetLog()
+        log.onStatus = { [weak self] held, line in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.hostRenderStatus(held: held, line: line) } }
+        }
+        let logging = log.start(path: logs.appendingPathComponent("XrealSpaces-glasses-\(stamp).log").path)
+        netLog = logging ? log : nil
+        if !logging { Log.info("hostrender", "can't listen for the glasses' log (port 51989); status won't be checked") }
+        hostLink.start()
+        DispatchQueue.global(qos: .userInitiated).async { [hostLink, weak self] in
+            if logging { hostLink.setNetLog(true) }
+            hostLink.enter { status in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        if status == 0 {
+                            Log.info("hostrender", "host render on: scene mode 1, glasses mode LSR")
+                            self.statusMessage = ""
+                        } else {
+                            Log.info("hostrender", "the glasses refused host render: \(status.map { "status \($0)" } ?? "no answer")")
+                            self.statusMessage = "The glasses refused host render (\(status.map { "\($0)" } ?? "no answer"))"
+                            self.leaveHostRender()
+                        }
+                    }
+                }
+            }
+        }
+        hostStatsTimer?.invalidate()
+        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let (sent, failed) = self.hostLink.takeStats()
+                let held = self.hostHeld.map { $0 ? "holding" : "NOT holding" } ?? "unknown"
+                Log.info("hostrender", String(format: "%.0f poses/s, %d not sent; glasses %@", Double(sent) / 5, failed, held))
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        hostStatsTimer = t
+    }
+
+    /// The compositor's status line (every 1000 frames): scene 1 with the remote tracker = holding.
+    private func hostRenderStatus(held: Bool, line: String) {
+        guard held != hostHeld else { return }
+        hostHeld = held
+        if held {
+            Log.info("hostrender", "the glasses are holding the picture (scene 1, remote tracker)")
+            statusMessage = ""
+        } else {
+            Log.info("hostrender", "the glasses are NOT holding the picture: \(line)")
+            statusMessage = "The glasses aren't holding the picture — stop (⌃⌥X) and start again"
+        }
+    }
+
+    /// Scene mode 0 and the glasses' log off; the pose stream closed.
+    private func leaveHostRender() {
+        hostEngageWork?.cancel()
+        hostEngageWork = nil
+        hostStatsTimer?.invalidate()
+        hostStatsTimer = nil
+        guard hostLink.isRunning else { return }
+        if netLog != nil { hostLink.setNetLog(false) }
+        hostLink.leave()
+        hostLink.stop()
+        netLog?.stop()
+        netLog = nil
+        UserDefaults.standard.set(false, forKey: Self.hostRenderFlag)
+        Log.info("hostrender", "host render off: scene mode 0")
+    }
+
+    /// A run that died in host render left the glasses' pilot in scene mode 1 (menu off, recenter refused).
+    private func recoverHostRenderIfNeeded() {
+        guard UserDefaults.standard.bool(forKey: Self.hostRenderFlag), !hostLink.isRunning else { return }
+        UserDefaults.standard.set(false, forKey: Self.hostRenderFlag)
+        DispatchQueue.global().async {
+            let l = HostRenderLink()
+            l.start()
+            l.setNetLog(false)
+            l.leave(timeout: 3)
+            l.stop()
+            Log.info("hostrender", "undid a host render session that didn't finish (scene mode 0)")
         }
     }
 
@@ -658,6 +858,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             v.source = self
             v.diagonalFOV = settings.diagonalFOV
             v.sceneProvider = { [space] _ in space.scene() }
+            if settings.outputMode == .hostRender {
+                // The frame spans the displays' real angle (1920x1200: tanY = tanX * 1200 / 1920); the record
+                // carries the pose each frame was drawn from, naming our pose stream only while it is fed.
+                let tx = settings.hostRenderTanX ?? HostRender.defaultTanX
+                let size = (GlassesLink.screen(for: glassesTarget() ?? 0)?.frame.size).map { ($0.width, $0.height) } ?? (1920, 1200)
+                let ty = tx * Double(size.1) / Double(size.0)
+                v.hostTangents = (tx, ty)
+                let counter = FrameCounter()
+                v.hostRecord = { [hostLink] q, width in
+                    let named = hostLink.isFed
+                    return HostRender.recordRow(named ? HostRender.xyzw(q) : SIMD4(0, 0, 0, 1), tanX: Float(tx), tanY: Float(ty),
+                                                poseNs: 0, frame: counter.next(), named: named, width: width)
+                }
+                v.onRecordCheck = { ok, w, h in
+                    Log.info("hostrender", ok ? "frame record check: decodes exactly (\(w)x\(h) drawable)"
+                                              : "frame record check FAILED on a \(w)x\(h) drawable: the glasses can't read it")
+                }
+                Log.info("hostrender", String(format: "picture spans %.1f° x %.1f° (tan %.4f x %.4f)", 2 * atan(tx) * 180 / .pi, 2 * atan(ty) * 180 / .pi, tx, ty))
+            }
             v.flat = settings.outputMode == .glassesAnchored
             v.flatInsetProvider = { [weak self] canvasWidthPx in
                 guard let self else { return 0 }
@@ -714,7 +933,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 guard let self else { return }
                 if let p = self.preview, p.isUsingSimulatedHead {
                     self.space.update(head: p.headPose)
-                } else if self.glassesWindow != nil, self.settings.outputMode == .macTracked {
+                } else if self.glassesWindow != nil, self.settings.outputMode.rendersFromHead {
                     self.space.update(head: self.tracker.pose(at: CACurrentMediaTime()).pose.orientation)
                 }
             }
@@ -768,6 +987,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         guard mode != settings.outputMode else { return }
         settings.outputMode = mode
         settings.save()
+        applyMotionMode()
         Log.info("app", "output mode \(mode.rawValue)")
         if glassesSession {
             // Restart the session in the new mode (switches the glasses' mode too).
@@ -938,7 +1158,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         case .vehicle:
             tracker.setVehicleMode(true)
             tracker.setCarRotationCutoff(hz: settings.carRotationCutoffHz)   // 0 = none (best in simulation)
-            tracker.setSmoothing(minCutoff: settings.smoothingMinCutoff)
+            // Host render: the glasses warp to the pose we stream, so it must be the true head (never smoothed).
+            tracker.setSmoothing(minCutoff: settings.outputMode == .hostRender ? nil : settings.smoothingMinCutoff)
             if !macMotion.start() { Log.info("motion", "MacBook motion sensors unavailable") }
             tracker.setFollow(timeConstant: settings.vehicleDriftSeconds > 0 ? settings.vehicleDriftSeconds : nil)
         }
@@ -1070,10 +1291,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         // Everything else lives under Advanced.
         let adv = NSMenuItem(title: "Advanced", action: nil, keyEquivalent: "")
         let am = NSMenu()
-        let modeLabels: [(OutputMode, String)] = [(.glassesAnchored, "Display: Glasses-anchored (recommended)"), (.macTracked, "Display: Mac-tracked 3D")]
-        for (i, (m, label)) in modeLabels.enumerated() {
+        let modeLabels: [(OutputMode, String)] = [(.hostRender, "Display: Host render — screens anywhere (recommended)"), (.glassesAnchored, "Display: Glasses-anchored canvas"), (.macTracked, "Display: Mac-tracked 3D")]
+        for (m, label) in modeLabels {
             let it = item(label, #selector(setOutputMode(_:)))
-            it.tag = i
+            it.tag = OutputMode.allCases.firstIndex(of: m) ?? 0
             it.state = settings.outputMode == m ? .on : .off
             am.addItem(it)
         }
@@ -1244,4 +1465,11 @@ extension AppController: SettingsActions {
         Log.info("tracking", "gyro calibration cleared — waiting for a rest")
     }
     func openLog() { openLogFile() }
+}
+
+/// Frame numbers for host render records (render thread).
+final class FrameCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n: UInt64 = 0
+    func next() -> UInt64 { lock.withLock { n += 1; return n } }
 }

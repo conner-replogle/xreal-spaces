@@ -98,4 +98,30 @@ enum GlassesLink {
     static func screen(for id: CGDirectDisplayID) -> NSScreen? {
         NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }
     }
+
+    /// Whether the display runs exactly `width`×`height` pixels (unscaled) at `hz`.
+    static func runs(_ id: CGDirectDisplayID, width: Int, height: Int, hz: Double) -> Bool {
+        guard let m = CGDisplayCopyDisplayMode(id) else { return false }
+        return m.pixelWidth == width && m.pixelHeight == height && abs(m.refreshRate - hz) < 1
+    }
+
+    /// Switches the display to an unscaled `width`×`height` mode at `hz` (host render: 1920x1200 at 60).
+    /// Returns a description of what happened.
+    @discardableResult
+    static func setMode(_ id: CGDirectDisplayID, width: Int, height: Int, hz: Double) -> String {
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
+        // Prefer 1x (points = pixels), then HiDPI at the same pixel size; never a scaled mode.
+        let fits = modes.filter { $0.pixelWidth == width && $0.pixelHeight == height && abs($0.refreshRate - hz) < 1 }
+            .sorted { ($0.width == width ? 0 : 1) < ($1.width == width ? 0 : 1) }
+        guard let mode = fits.first else {
+            let offered = modes.map { "\($0.pixelWidth)x\($0.pixelHeight)@\(Int($0.refreshRate.rounded()))" }
+            return "no \(width)x\(height)@\(Int(hz)) mode; offered: \(Set(offered).sorted().joined(separator: ", "))"
+        }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return "display configuration failed" }
+        CGConfigureDisplayWithDisplayMode(config, id, mode, nil)
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        return "set \(mode.width)x\(mode.height) pts (\(mode.pixelWidth)x\(mode.pixelHeight) px) @\(Int(mode.refreshRate.rounded())) Hz: \(err.rawValue)"
+    }
 }

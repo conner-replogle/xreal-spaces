@@ -83,7 +83,8 @@ struct SettingsView: View {
     private var displayTab: some View {
         Form {
             Picker("Mode", selection: Binding(get: { m.s.outputMode }, set: { v in m.set { $0.outputMode = v } })) {
-                Text("Mac-tracked 3D — screens anywhere around you").tag(OutputMode.macTracked)
+                Text("Host render — screens anywhere, held still by the glasses (firmware 2.1+)").tag(OutputMode.hostRender)
+                Text("Mac-tracked 3D — screens anywhere, our tracking only").tag(OutputMode.macTracked)
                 Text("Glasses-anchored — the glasses hold one wide canvas").tag(OutputMode.glassesAnchored)
             }
             Picker("Layout", selection: Binding(get: { m.layoutName }, set: { name in

@@ -774,3 +774,58 @@ import simd
         }
     }
 }
+
+/// Host render encoders against golden bytes printed by the reference C encoder
+/// (pablo-collantes/xreal-spatial-desk tools/linux/desk/hostrender.c, proven on a 1S; Fixtures/hostrender-golden.txt).
+@Suite struct HostRenderTests {
+    static let golden: [String: String] = {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/hostrender-golden.txt")
+        var out: [String: String] = [:]
+        for line in (try? String(contentsOf: url, encoding: .utf8))?.split(separator: "\n") ?? [] {
+            let p = line.split(separator: " ")
+            if p.count == 2 { out[String(p[0])] = String(p[1]) }
+        }
+        return out
+    }()
+    static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
+    let q = SIMD4<Float>(0.0123, -0.4567, 0.0089, 0.8895)
+
+    @Test func poseMessageMatchesReference() {
+        #expect(Self.hex(HostRender.poseMessage(q, timestampNs: 123_456_789_012_345)) == Self.golden["pose"])
+    }
+
+    @Test func recordPayloadMatchesReference() {
+        #expect(Self.hex(HostRender.payload(q, tanX: 0.3855, tanY: 0.2409375, poseNs: 987_654_321, frame: 42, named: true)) == Self.golden["payload_named"])
+        #expect(Self.hex(HostRender.payload(SIMD4(0, 0, 0, 1), tanX: 0.3855, tanY: 0.2409375, poseNs: 0, frame: 7, named: false)) == Self.golden["payload_unnamed"])
+    }
+
+    @Test func pixelCodeMatchesReferenceAndDecodes() throws {
+        let p = HostRender.payload(q, tanX: 0.3855, tanY: 0.2409375, poseNs: 987_654_321, frame: 42, named: true)
+        let row = try #require(HostRender.bits(for: p, width: 1920))
+        #expect(row.map { String($0) }.joined() == Self.golden["row"])
+        #expect(HostRender.decode(bits: row) == p)
+        var broken = row; broken[40] ^= 1
+        #expect(HostRender.decode(bits: broken) == nil)
+        let bgra = try #require(HostRender.recordRow(q, tanX: 0.3855, tanY: 0.2409375, poseNs: 1, frame: 1, named: true, width: 1920))
+        #expect(bgra.count == 1920 * 4 && Set(bgra).isSubset(of: [0, 255]))
+    }
+
+    @Test func controlMessages() {
+        let lsr = HostRender.lateWarpMessage()
+        #expect(Self.hex(lsr) == "2af800000028" + "2000000000000000" + String(repeating: "00", count: 20) + "08000000" + "00cd000000021802")
+        let hb = HostRender.heartbeat(hostNs: 0x0102030405060708)
+        #expect(hb.count == 6 + 33 && hb[0] == 0x27 && hb[1] == 0x10 && hb[5] == 33 && hb[6] == 1 && hb[7] == 0x08 && hb[14] == 0x01)
+    }
+
+    @Test func calibrationAndFirmware() {
+        let json = #"{"display":{"resolution":[1920,1080],"k_left_display":[2490.0,0,960],"k_right_display":[2490.4,0,960]}}"#
+        let t = HostRender.tanX(fromCalibration: Data(json.utf8))
+        #expect(t != nil && abs(t! - 960 / 2490.2) < 1e-9)
+        #expect(HostRender.tanX(fromCalibration: Data("{}".utf8)) == nil)
+        #expect(HostRender.firmwareSupportsHostRender("2.1.0.20261101"))
+        #expect(HostRender.firmwareSupportsHostRender("2.3.1"))
+        #expect(!HostRender.firmwareSupportsHostRender("1.8.1.20260318103929"))
+        #expect(!HostRender.firmwareSupportsHostRender("2.0.9"))
+    }
+}

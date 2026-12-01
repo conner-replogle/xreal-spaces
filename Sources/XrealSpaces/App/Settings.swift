@@ -8,10 +8,17 @@ enum OutputMode: String, Codable, CaseIterable {
     case glassesAnchored
     /// The Mac renders the screens in 3D from the head pose (works with any glasses mode).
     case macTracked
+    /// Host render: the Mac renders the screens in 3D and stamps each frame with its head pose; the glasses'
+    /// X1 chip re-aims every strip of the frame to the newest head pose as it lights up (late warp). Screens
+    /// anywhere, no recentering, no visible render latency. Needs glasses firmware 2.1.0 or later.
+    case hostRender
+
+    /// The Mac draws the 3D space from the head pose (as opposed to the glasses' one flat canvas).
+    var rendersFromHead: Bool { self != .glassesAnchored }
 }
 
 struct Settings: Codable, Equatable {
-    var outputMode = OutputMode.glassesAnchored
+    var outputMode = OutputMode.hostRender
     /// Level correction for the view, degrees (pitch up +, roll left +): fixes screens that look tilted
     /// because the displays sit at an angle to the motion sensor, or the glasses sit tilted on the face.
     /// Head-tracking filter: the Kalman filter (default) or the classic complementary filter.
@@ -31,6 +38,10 @@ struct Settings: Codable, Equatable {
     var carCompensationStrength = 1.0
     var canvasPixelsPerDegree = 41.5
     var refreshRate = 60.0
+    /// Host render: the half-angle tangent of the glasses' displays, from their factory calibration.
+    var hostRenderTanX: Double? = nil
+    /// Set once host render became the default (moves existing users onto it once).
+    var hostRenderIntroduced = false
     /// The arrangement of screens in the space (MacBook screen + virtual screens), and saved layouts.
     var space = SpaceLayoutPreset.dual
     var savedLayouts: [SpaceLayoutPreset] = []
@@ -64,12 +75,18 @@ struct Settings: Codable, Equatable {
     static func load() -> Settings {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Settings() }
         // Tolerate missing keys from older versions by merging over defaults.
-        if let s = try? JSONDecoder().decode(Settings.self, from: data) { return s }
+        if let s = try? JSONDecoder().decode(Settings.self, from: data) { return s.migrated() }
         guard var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let defaults = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(Settings())) as? [String: Any] else { return Settings() }
         dict.merge(defaults) { old, _ in old }
         guard let merged = try? JSONSerialization.data(withJSONObject: dict),
               let s = try? JSONDecoder().decode(Settings.self, from: merged) else { return Settings() }
+        return s.migrated()
+    }
+
+    private func migrated() -> Settings {
+        var s = self
+        if !s.hostRenderIntroduced { s.hostRenderIntroduced = true; s.outputMode = .hostRender; s.save() }
         return s
     }
 

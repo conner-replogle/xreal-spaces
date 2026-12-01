@@ -374,6 +374,12 @@ public final class HeadTracker: @unchecked Sendable {
 
     public var currentStats: Stats { lock.withLock { stats } }
 
+    /// The newest head orientation (head → world, the same frame `pose(at:)` predicts in), unpredicted, and
+    /// whether tracking has started. Host render streams this, one per IMU sample.
+    public var latestOrientation: (orientation: simd_quatd, ready: Bool) {
+        lock.withLock { (current.orientation, (tuning.useESKF ? eskf.isInitialized : filter.isInitialized) && !needsRecenter) }
+    }
+
     /// Diagnostics of the Kalman filter's rest detector: (tremor ratio, jitter °/s, noise floor °/s, still s).
     public var restDiagnostics: (ratio: Double, jitter: Double, floor: Double, still: Double) {
         lock.withLock { (eskf.tremorRatio, eskf.jitterRMS * 180 / .pi, eskf.noiseFloor * 180 / .pi, eskf.stillFor) }
