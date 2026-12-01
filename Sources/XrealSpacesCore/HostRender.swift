@@ -256,6 +256,18 @@ public enum HostRender {
         return n > 0.5 ? q / n : nil
     }
 
+    /// The gyro's offset per temperature (`IMU.device_1.gyro_bias_temp_data`: temp °C, bias rad/s in the IMU's axes).
+    public static func gyroTemperatureTable(fromCalibration json: Data) -> [(t: Double, bias: SIMD3<Double>)]? {
+        guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let imu = root["IMU"] as? [String: Any], let dev = imu["device_1"] as? [String: Any],
+              let rows = dev["gyro_bias_temp_data"] as? [[String: Any]] else { return nil }
+        let out = rows.compactMap { r -> (t: Double, bias: SIMD3<Double>)? in
+            guard let t = r["temp"] as? Double, let b = r["bias"] as? [Double], b.count == 3 else { return nil }
+            return (t, SIMD3(b[0], b[1], b[2]))
+        }
+        return out.count >= 2 ? out.sorted { $0.t < $1.t } : nil
+    }
+
     /// Whether a firmware version string is one host render is known on (2.1.0 or later).
     public static func firmwareSupportsHostRender(_ version: String) -> Bool {
         let parts = version.split(separator: ".").prefix(2).compactMap { Int($0) }

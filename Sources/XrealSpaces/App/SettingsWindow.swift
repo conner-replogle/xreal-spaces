@@ -17,8 +17,6 @@ protocol SettingsActions: AnyObject {
     func setGlassesBrightness(_ level: Int)
     func showVirtualGlasses()
     func openLog()
-    func setLevel(pitch: Double, roll: Double)
-    func levelFromCurrentPose()
     func resetCurrentLayout()
     func recalibrateGyro()
 }
@@ -115,26 +113,6 @@ struct SettingsView: View {
                    isOn: Binding(get: { m.s.motionMode == .vehicle }, set: { v in m.set { $0.motionMode = v ? .vehicle : .world } }))
             if m.s.motionMode == .vehicle {
                 Text("Keep the MacBook on a seat or console, not on your lap.").font(.caption).foregroundStyle(.secondary)
-            }
-            Section("Level") {
-                LabeledContent("Pitch") {
-                    HStack {
-                        Slider(value: Binding(get: { m.s.levelPitch }, set: { v in m.actions?.setLevel(pitch: (v * 2).rounded() / 2, roll: m.s.levelRoll); m.refresh() }), in: -15...15)
-                        Text(String(format: "%+.1f°", m.s.levelPitch)).monospacedDigit().frame(width: 52)
-                    }
-                }
-                LabeledContent("Roll") {
-                    HStack {
-                        Slider(value: Binding(get: { m.s.levelRoll }, set: { v in m.actions?.setLevel(pitch: m.s.levelPitch, roll: (v * 2).rounded() / 2); m.refresh() }), in: -10...10)
-                        Text(String(format: "%+.1f°", m.s.levelRoll)).monospacedDigit().frame(width: 52)
-                    }
-                }
-                HStack {
-                    Button("Level Now") { m.actions?.levelFromCurrentPose(); m.refresh() }
-                    Button("Reset") { m.actions?.setLevel(pitch: 0, roll: 0); m.refresh() }
-                }
-                Text("Screens look tilted? Hold your head level, look straight ahead and press Level Now (or ⌃⌥L while wearing the glasses). Fine-tune with the sliders.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             LabeledContent("Gyro calibration") {
                 HStack {

@@ -420,6 +420,14 @@ public final class HeadTracker: @unchecked Sendable {
     /// Learned gyro bias change per °C (render frame, rad/s/°C), for saving between sessions.
     public var temperatureSlope: SIMD3<Double> { lock.withLock { eskf.biasPerDegree } }
 
+    /// The factory's gyro-offset-vs-temperature table (sensor axes, rad/s); replaces the learned slope.
+    public func setGyroTemperatureTable(_ rows: [(t: Double, bias: SIMD3<Double>)]) {
+        lock.withLock {
+            eskf.temperatureTable = rows.sorted { $0.t < $1.t }.map { ($0.t, axisMap.gyro * $0.bias) }
+
+        }
+    }
+
     /// Forgets the gyro calibration (bias and temperature slope); it is re-learned at the next rest.
     public func clearGyroCalibration() {
         lock.withLock {

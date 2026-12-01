@@ -36,7 +36,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var glassesWindow: NSWindow?
     private var hotKey: HotKey?
     private var stopHotKey: HotKey?
-    private var levelKey: HotKey?
     private var biasSaveTimer: Timer?
     private var titleResetWork: DispatchWorkItem?
     private var statusMessage = ""
@@ -108,12 +107,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         hotKey = HotKey(keyCode: UInt32(kVK_ANSI_R), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
             MainActor.assumeIsolated { self?.recenter() }
         }
-        // ⌃⌥L = level the screens (hold your head level and look straight ahead).
-        levelKey = HotKey(keyCode: UInt32(kVK_ANSI_L), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
-            MainActor.assumeIsolated { self?.levelNow() }
+        if settings.levelPitch != 0 || settings.levelRoll != 0 {
+            // The old camera "level" tilted the camera away from the displays: screens swayed as the head
+            // turned. Gravity defines level; the setting is gone.
+            settings.levelPitch = 0; settings.levelRoll = 0; settings.save()
+            Log.info("tracking", "removed the old level correction (a camera tilt)")
         }
-        tracker.setLevel(pitch: settings.levelPitch, roll: settings.levelRoll)
         if let r = settings.displayRotation, r.count == 4 { applyFactoryMount(SIMD4(r[0], r[1], r[2], r[3]), firstTime: false) }
+        applyTemperatureTable(settings.gyroTemperatureTable, save: false)
         applyFilterChoice()
         // Start from the last saved gyro calibration so tracking does not drift even if the glasses are
         // put on immediately; keep it up to date whenever they rest still.
@@ -124,7 +125,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             settings.save()
         }
         if let b = settings.savedGyroBias, b.count == 3 {
-            let k = settings.savedBiasPerDegree.flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
+            let k = settings.gyroTemperatureTable != nil ? nil : settings.savedBiasPerDegree.flatMap { $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil }
             tracker.seedGyroBias(SIMD3(b[0], b[1], b[2]), perDegree: k)
             Log.info("tracking", String(format: "using saved gyro calibration %.3f %.3f %.3f °/s", b[0] * 57.3, b[1] * 57.3, b[2] * 57.3))
         }
@@ -567,7 +568,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             return false
         }
         // 2. The displays' real field of view, from the factory calibration (once).
-        if settings.hostRenderTanX == nil || settings.displayRotation == nil {
+        if settings.hostRenderTanX == nil || settings.displayRotation == nil || settings.gyroTemperatureTable == nil {
             if !calibrationAsked {
                 calibrationAsked = true
                 hostCalibrationAskedAt = now
@@ -578,6 +579,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                         if case .string(let json) = r {
                             t = HostRender.tanX(fromCalibration: Data(json.utf8))
                             rot = HostRender.displayRotation(fromCalibration: Data(json.utf8))
+                            let table = HostRender.gyroTemperatureTable(fromCalibration: Data(json.utf8))
+                            DispatchQueue.main.async { self?.applyTemperatureTable(table?.map { [$0.t, $0.bias.x, $0.bias.y, $0.bias.z] }, save: true) }
                             try? json.write(to: FileManager.default.homeDirectoryForCurrentUser
                                 .appendingPathComponent("Library/Logs/XrealSpaces-factory-calibration.json"), atomically: true, encoding: .utf8)
                         }
@@ -639,6 +642,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         return true
     }
 
+    /// The factory's gyro-offset-vs-temperature table (replaces the slope the filter learned itself).
+    private func applyTemperatureTable(_ rows: [[Double]]?, save: Bool) {
+        guard let rows, rows.count >= 2, rows.allSatisfy({ $0.count == 4 }) else { return }
+        tracker.setGyroTemperatureTable(rows.map { ($0[0], SIMD3($0[1], $0[2], $0[3])) })
+        if save {
+            settings.gyroTemperatureTable = rows
+            settings.savedBiasPerDegree = nil
+            settings.save()
+            let span = rows.map { $0[0] }
+            Log.info("tracking", String(format: "gyro offset follows the factory temperature table (%d points, %.0f–%.0f °C)", rows.count, span.min() ?? 0, span.max() ?? 0))
+        }
+    }
+
     /// Draw with the displays' own axes (factory calibration), not the motion sensor's.
     private func applyFactoryMount(_ rot: SIMD4<Double>, firstTime: Bool) {
         let q = HeadTracker.renderMount(fromDisplayToIMU: rot)
@@ -648,11 +664,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                                     2 * acos(min(1, abs(q.real))) * 180 / .pi, asin(max(-1, min(1, f.y))) * 180 / .pi, atan2(f.x, -f.z) * 180 / .pi))
         if firstTime {
             settings.displayRotation = [rot.x, rot.y, rot.z, rot.w]
-            // The manual level was compensating for this offset; start again from level.
-            if settings.levelPitch != 0 || settings.levelRoll != 0 {
-                Log.info("tracking", String(format: "manual level %+.1f°/%+.1f° reset: the factory axes replace it", settings.levelPitch, settings.levelRoll))
-                setLevel(pitch: 0, roll: 0)
-            }
             settings.save()
             tracker.recenter()
         }
@@ -810,7 +821,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             v.source = self
             v.diagonalFOV = settings.diagonalFOV
             v.sceneProvider = { [space] _ in space.scene() }
-            v.neck = settings.neckModel ? NeckModel() : nil
             do {
                 // The frame spans the displays' real angle (1920x1200: tanY = tanX * 1200 / 1920); the record
                 // carries the pose each frame was drawn from, naming our pose stream only while it is fed.
@@ -979,12 +989,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.seeThroughEnabled = settings.seeThrough
     }
 
-    @objc private func toggleNeckModel() {
-        settings.neckModel.toggle(); settings.save()
-        (glassesWindow?.contentView as? SpaceView)?.neck = settings.neckModel ? NeckModel() : nil
-        Log.info("render", "neck model \(settings.neckModel ? "on" : "off")")
-    }
-
     @objc private func toggleLookToFocus() {
         settings.lookToFocus.toggle(); settings.save()
         space.lookToFocusEnabled = settings.lookToFocus
@@ -995,27 +999,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.setCurvature(curved ? 0 : 1)
     }
 
-    /// Levels the screens to the current head pose (hold your head level, look straight ahead).
-    @objc func levelNow() {
-        guard let c = tracker.levelCorrectionForCurrentPose() else { flashTitle(" no tracking"); return }
-        setLevel(pitch: c.pitch, roll: c.roll)
-        tracker.recenter()
-        Log.info("tracking", String(format: "leveled: pitch %+.1f° roll %+.1f°", c.pitch, c.roll))
-        flashTitle(String(format: " level %+.1f° / %+.1f°", c.pitch, c.roll))
-    }
-
     func applyFilterChoice() {
         var t = tracker.currentTuning
         t.useESKF = !settings.classicFilter
         tracker.setTuning(t)
         Log.info("tracking", "filter: \(settings.classicFilter ? "classic" : "Kalman")")
-    }
-
-    func setLevel(pitch: Double, roll: Double) {
-        settings.levelPitch = pitch
-        settings.levelRoll = roll
-        settings.save()
-        tracker.setLevel(pitch: pitch, roll: roll)
     }
 
     /// Shows a short message next to the menu bar icon (visible in the glasses on the MacBook screen).
@@ -1117,7 +1105,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         menu.addItem(item(glassesWindow == nil && !glassesSession ? "Show Screens in Glasses" : "Stop Showing in Glasses", #selector(toggleGlasses)))
         let rc = item("Recenter  (⌃⌥R)", #selector(recenter))
         menu.addItem(rc)
-        menu.addItem(item("Level Screens  (⌃⌥L — head level, look straight)", #selector(levelNow)))
         let car = item("Car Mode", #selector(toggleCarMode))
         car.state = settings.motionMode == .vehicle ? .on : .off
         menu.addItem(car)
@@ -1162,9 +1149,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let ltf = item("Look to Focus", #selector(toggleLookToFocus))
         ltf.state = settings.lookToFocus ? .on : .off
         menu.addItem(ltf)
-        let neckItem = item("Neck Model (parallax as you turn)", #selector(toggleNeckModel))
-        neckItem.state = settings.neckModel ? .on : .off
-        menu.addItem(neckItem)
         let seeThroughItem = item("See-Through When Looking Down", #selector(toggleSeeThrough))
         seeThroughItem.state = settings.seeThrough ? .on : .off
         menu.addItem(seeThroughItem)
@@ -1324,7 +1308,6 @@ extension AppController: SettingsActions {
     }
 
     func showVirtualGlasses() { showPreview() }
-    func levelFromCurrentPose() { levelNow() }
     func resetCurrentLayout() { resetLayout() }
 
     func recalibrateGyro() {

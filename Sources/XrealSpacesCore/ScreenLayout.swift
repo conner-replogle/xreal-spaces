@@ -91,13 +91,3 @@ public enum Projection {
         return simd_float4x4(simd_quatf(ix: Float(q.imag.x), iy: Float(q.imag.y), iz: Float(q.imag.z), r: Float(q.real)))
     }
 }
-
-/// 3DoF neck model: the head turns about a pivot in the neck, so the eyes move as it turns. Without this,
-/// screens a metre or two away lack the parallax real objects show and seem to turn with the head.
-public struct NeckModel: Sendable, Equatable {
-    /// The eyes relative to the pivot, head axes (x right, y up, z back), metres.
-    public var eyesFromPivot: SIMD3<Double>
-    public init(eyesFromPivot: SIMD3<Double> = SIMD3(0, 0.10, -0.08)) { self.eyesFromPivot = eyesFromPivot }
-    /// Where the eyes are for a head orientation, relative to where they are when looking straight ahead.
-    public func eyePosition(_ q: simd_quatd) -> SIMD3<Double> { q.act(eyesFromPivot) - eyesFromPivot }
-}

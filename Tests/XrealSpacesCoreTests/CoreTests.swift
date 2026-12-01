@@ -783,6 +783,19 @@ import simd
         #expect(abs(cameraFwd.x - renderFwd.x) < 1e-9)                            // same physical direction (x right in both)
     }
 
+    @Test func temperatureTableMovesTheBias() throws {
+        let json = #"{"IMU":{"device_1":{"gyro_bias_temp_data":[{"temp":40,"bias":[0.002,0,0]},{"temp":30,"bias":[0.001,0,0]}]}}}"#
+        let table = try #require(HostRender.gyroTemperatureTable(fromCalibration: Data(json.utf8)))
+        #expect(table.map(\.t) == [30, 40])
+        var f = OrientationESKF()
+        f.temperatureTable = table.map { ($0.t, $0.bias) }
+        f.update(gyro: .zero, accel: SIMD3(0, 9.80665, 0), dt: 0.001, temperature: 30)
+        f.seedBias(SIMD3(0.005, 0, 0))
+        f.update(gyro: .zero, accel: SIMD3(0, 9.80665, 0), dt: 0.001, temperature: 30)
+        f.update(gyro: .zero, accel: SIMD3(0, 9.80665, 0), dt: 0.001, temperature: 35)
+        #expect(abs(f.bias.x - 0.0055) < 1e-9, "the table's change (0.0005) is added to the measured offset: \(f.bias.x)")
+    }
+
     @Test func screenSizeFloats() {
         #expect(HostRender.floatSetBody(1) == [0x1A, 0x05, 0x0D, 0x00, 0x00, 0x80, 0x3F])
         // Reply 22 07 08 00 15 <1.3f>: status 0, field 2 = 1.3.
@@ -803,16 +816,39 @@ import simd
     }
 }
 
-@Suite struct NeckModelTests {
-    @Test func eyesSwingAroundTheNeck() {
-        let n = NeckModel()
-        #expect(simd_length(n.eyePosition(simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))) < 1e-12)
-        // Turning 90° left: eyes 8 cm in front of the pivot end up 8 cm to its left and back level with it.
-        let p = n.eyePosition(simd_quatd(angle: .pi / 2, axis: SIMD3(0, 1, 0)))
-        #expect(abs(p.x + 0.08) < 1e-9 && abs(p.z - 0.08) < 1e-9 && abs(p.y) < 1e-9)
-        // The camera sits at the eyes: a world point straight ahead at 1.5 m maps through the view matrix.
-        let v = Projection.view(orientation: simd_quatd(ix: 0, iy: 0, iz: 0, r: 1), position: SIMD3(0.1, 0, 0))
-        let q = v * SIMD4<Float>(0, 0, -1.5, 1)
-        #expect(abs(q.x + 0.1) < 1e-6 && abs(q.z + 1.5) < 1e-6)
+/// Turning side to side, the IMU swings about the neck: its accelerometer sees ω²r and αr on top of gravity
+/// (false tilt). A filter that trusts gravity then rolls/pitches the world as the head turns ("screens rotate
+/// side to side"). XREAL gates and yaw-strips its gravity updates; so do we.
+@Suite struct TurnTiltTests {
+    static func worstTilt(gating: Bool) -> Double {
+        var cfg = OrientationESKF.Config()
+        cfg.xrealGating = gating
+        var f = OrientationESKF(config: cfg)
+        let r = SIMD3<Double>(0, -0.10, 0.08)                     // IMU relative to the neck pivot (below… behind is +z)
+        let dt = 0.001, amp = 30.0 * .pi / 180, w0 = 2 * Double.pi * 1.0
+        var worst = 0.0
+        for _ in 0..<2_000 { f.update(gyro: .zero, accel: SIMD3(0, 9.80665, 0), dt: dt) }   // 2 s at rest first
+        for i in 0..<20_000 {                                      // then 20 s of turning ±30° at 1 Hz
+            let t = Double(i) * dt
+            let yaw = amp * sin(w0 * t), rate = amp * w0 * cos(w0 * t), acc = -amp * w0 * w0 * sin(w0 * t)
+            let q = simd_quatd(angle: yaw, axis: SIMD3(0, 1, 0))
+            let wv = SIMD3(0, rate, 0), av = SIMD3(0, acc, 0)
+            // Specific force at the IMU (world): gravity reaction + centripetal + tangential, into the body frame.
+            let rw = q.act(r)
+            let aWorld = SIMD3<Double>(0, 9.80665, 0) + simd_cross(av, rw) + simd_cross(wv, simd_cross(wv, rw))
+            f.update(gyro: SIMD3(0, rate, 0), accel: q.inverse.act(aWorld), dt: dt)
+            if t > 2 {
+                let up = f.q.act(SIMD3<Double>(0, 1, 0))           // where the filter thinks body-up is, vs true up
+                let trueUp = q.act(SIMD3<Double>(0, 1, 0))
+                worst = max(worst, acos(min(1, simd_dot(up, trueUp))) * 180 / .pi)
+            }
+        }
+        return worst
+    }
+
+    @Test func turningDoesNotTiltTheWorld() {
+        let with = Self.worstTilt(gating: true), without = Self.worstTilt(gating: false)
+        print(String(format: "worst tilt while turning: %.3f° with XREAL gating, %.3f° without", with, without))
+        #expect(with < 0.05, "tilt \(with)°")
     }
 }

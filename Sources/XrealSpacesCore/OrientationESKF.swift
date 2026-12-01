@@ -40,6 +40,13 @@ public struct OrientationESKF: Sendable {
         /// Upper limit on how fast a gravity correction may turn the view, rad/s (keeps corrections
         /// invisible; a Kalman step can otherwise jump when it is still uncertain).
         public var maxCorrectionRate = 0.3 * Double.pi / 180
+        /// Gravity-update gating as XREAL's filter does it (variances over 400-sample windows): full update when
+        /// quiet, a yaw-free one while moving, none above these (the accelerometer then mostly sees the head
+        /// swinging about the neck: false tilt that would roll and pitch the world as you turn).
+        public var xrealGating = true
+        public var quietGyroVariance = 0.003, quietAccelVariance = 0.01
+        public var movingGyroVariance = 0.1, movingAccelVariance = 1.0
+        public static let window = 400
         public init() {}
     }
 
@@ -82,6 +89,46 @@ public struct OrientationESKF: Sendable {
         for i in 3..<6 { P[i * 6 + i] = pow(0.3 * .pi / 180, 2) }
     }
 
+    /// The gyro's offset against temperature from the factory (render axes, sorted by temperature). Only its
+    /// changes are used: the absolute values differ from the stream's own offset.
+    public var temperatureTable: [(t: Double, b: SIMD3<Double>)] = []
+
+    /// Piecewise-linear lookup; the end values outside the table.
+    static func interpolate(_ table: [(t: Double, b: SIMD3<Double>)], _ t: Double) -> SIMD3<Double> {
+        guard let first = table.first, let last = table.last else { return .zero }
+        if t <= first.t { return first.b }
+        if t >= last.t { return last.b }
+        var i = 1
+        while table[i].t < t { i += 1 }
+        let a = table[i - 1], b = table[i]
+        let x = (t - a.t) / max(b.t - a.t, 1e-9)
+        return a.b + (b.b - a.b) * x
+    }
+
+    // 400-sample windows of gyro and accel (running sums) for XREAL's gating.
+    private var gWin: [SIMD3<Double>] = [], aWin: [SIMD3<Double>] = []
+    private var winAt = 0
+    private var gSum = SIMD3<Double>.zero, gSq = SIMD3<Double>.zero, aSum = SIMD3<Double>.zero, aSq = SIMD3<Double>.zero
+    /// Diagnostics: the last gating decision (0 none, 1 moving/yaw-free, 2 quiet).
+    public private(set) var gravityMode = 0
+
+    private mutating func addToWindows(_ g: SIMD3<Double>, _ a: SIMD3<Double>) -> (gVar: Double, aVar: Double)? {
+        let n = Config.window
+        if gWin.count < n {
+            gWin.append(g); aWin.append(a)
+        } else {
+            let og = gWin[winAt], oa = aWin[winAt]
+            gSum -= og; gSq -= og * og; aSum -= oa; aSq -= oa * oa
+            gWin[winAt] = g; aWin[winAt] = a
+            winAt = (winAt + 1) % n
+        }
+        gSum += g; gSq += g * g; aSum += a; aSq += a * a
+        guard gWin.count == n else { return nil }
+        let c = Double(n)
+        let gv = gSq / c - (gSum / c) * (gSum / c), av = aSq / c - (aSum / c) * (aSum / c)
+        return (max(gv.x, gv.y, gv.z, 0), max(av.x, av.y, av.z, 0))
+    }
+
     /// Skip gravity updates (e.g. in a moving car, where acceleration would corrupt tilt and bias).
     public var gravityUpdatesEnabled = true
 
@@ -89,6 +136,8 @@ public struct OrientationESKF: Sendable {
         bias = b
         biasMeasured = true
         if let k = perDegree { biasPerDegree = k }
+        // As XREAL's ResetGyroBias: no attitude–bias cross-covariance, so a new bias never moves the view.
+        for i in 0..<3 { for j in 3..<6 { P[i * 6 + j] = 0; P[j * 6 + i] = 0 } }
         for i in 3..<6 { P[i * 6 + i] = pow(0.05 * .pi / 180, 2) }
     }
 
@@ -116,9 +165,14 @@ public struct OrientationESKF: Sendable {
         }
         guard dt > 0, dt < 0.1 else { return }
 
-        // Temperature-driven bias change since the last sample.
+        // Temperature-driven bias change since the last sample: the factory table's change when known,
+        // else the slope learned from rests.
         if config.temperatureCompensation, let t = temperature, let lt = lastTemperature {
-            bias += biasPerDegree * (t - lt)
+            if !temperatureTable.isEmpty {
+                bias += Self.interpolate(temperatureTable, t) - Self.interpolate(temperatureTable, lt)
+            } else {
+                bias += biasPerDegree * (t - lt)
+            }
         }
         if let t = temperature { lastTemperature = t }
 
@@ -198,15 +252,36 @@ public struct OrientationESKF: Sendable {
         }
 
         // ---- Gravity update ----
-        if gravityUpdatesEnabled, an > 1 {
+        let windows = addToWindows(gyro, accel)
+        var stripYaw = false
+        var gated = true
+        var xrealSigma: Double?
+        if config.xrealGating {
+            if let w = windows {
+                if w.gVar < config.quietGyroVariance && w.aVar < config.quietAccelVariance {
+                    gravityMode = 2
+                } else if w.gVar < config.movingGyroVariance && w.aVar < config.movingAccelVariance {
+                    gravityMode = 1; stripYaw = true
+                } else {
+                    gravityMode = 0; gated = false
+                }
+                // σ = 0.2 + 5·√(accel std) m/s², as a direction error (rad).
+                xrealSigma = min(20, max(0.2, 0.2 + 5 * sqrt(sqrt(w.aVar)))) / g
+                stripYaw = true                              // a gravity update never turns the view about up
+            } else {
+                gravityMode = 0; gated = false               // windows not full yet
+            }
+        }
+        if gravityUpdatesEnabled, gated, an > 1 {
             let z = accel / an
             let h = q.inverse.act(SIMD3(0, 1, 0))
             let r = z - h
             let hx = Self.skew(h)
             var H = [Double](repeating: 0, count: 18)
             for row in 0..<3 { for c in 0..<3 { H[row * 6 + c] = hx[row][c] } }
-            let sigma = config.accelNoise + config.accelNoisePerAccel * abs(an - g) + config.accelNoisePerRate * simd_length(w)
-            update(residual: [r.x, r.y, r.z], H: H, noise: sigma * sigma, maxAttitudeStep: config.maxCorrectionRate * dt)
+            let sigma = xrealSigma ?? (config.accelNoise + config.accelNoisePerAccel * abs(an - g) + config.accelNoisePerRate * simd_length(w))
+            update(residual: [r.x, r.y, r.z], H: H, noise: sigma * sigma, maxAttitudeStep: config.maxCorrectionRate * dt,
+                   stripYaw: stripYaw)
         }
     }
 
@@ -223,7 +298,7 @@ public struct OrientationESKF: Sendable {
 
     /// Kalman update with a 3-row measurement (H is 3×6 row-major), isotropic noise.
     private mutating func update(residual r: [Double], H: [Double], noise: Double, maxAttitudeStep: Double = .infinity,
-                                 attitudeLocked: Bool = false) {
+                                 attitudeLocked: Bool = false, stripYaw: Bool = false) {
         // S = H P Hᵀ + R (3×3), K = P Hᵀ S⁻¹ (6×3).
         var PHt = [Double](repeating: 0, count: 18)               // 6×3
         for i in 0..<6 { for j in 0..<3 { var s = 0.0; for k in 0..<6 { s += P[i * 6 + k] * H[j * 6 + k] }; PHt[i * 3 + j] = s } }
@@ -234,6 +309,15 @@ public struct OrientationESKF: Sendable {
         for i in 0..<6 { for j in 0..<3 { var s = 0.0; for k in 0..<3 { s += PHt[i * 3 + k] * Si[j][k] }; K[i * 3 + j] = s } }
         // Attitude locked: a Schmidt ("consider") update; the attitude keeps its value and its uncertainty.
         if attitudeLocked { for i in 0..<9 { K[i] = 0 } }
+        if stripYaw {
+            // Remove the part of the attitude correction about world up (in body axes): heading is never changed.
+            let u = q.inverse.act(SIMD3<Double>(0, 1, 0))
+            for j in 0..<3 {
+                let col = SIMD3(K[0 * 3 + j], K[1 * 3 + j], K[2 * 3 + j])
+                let p = col - u * simd_dot(col, u)
+                K[0 * 3 + j] = p.x; K[1 * 3 + j] = p.y; K[2 * 3 + j] = p.z
+            }
+        }
         var dx = [Double](repeating: 0, count: 6)
         for i in 0..<6 { dx[i] = K[i * 3] * r[0] + K[i * 3 + 1] * r[1] + K[i * 3 + 2] * r[2] }
         // Rate-limit the attitude part of the correction (the whole step is scaled to stay consistent).
@@ -247,7 +331,7 @@ public struct OrientationESKF: Sendable {
         for i in 0..<6 { for j in 0..<6 { KH[i * 6 + j] = K[i * 3] * H[j] + K[i * 3 + 1] * H[6 + j] + K[i * 3 + 2] * H[12 + j] } }
         var IKH = KH.map { -$0 }
         for i in 0..<6 { IKH[i * 6 + i] += 1 }
-        if attitudeLocked {
+        if attitudeLocked || stripYaw {
             // Joseph form, valid for a gain that is not the optimal one: P = (I−KH) P (I−KH)ᵀ + K R Kᵀ.
             P = Self.mul(Self.mul(IKH, P), Self.transpose(IKH))
             for i in 0..<6 { for j in 0..<6 {
@@ -275,6 +359,7 @@ public struct OrientationESKF: Sendable {
             tempSamples.append((t, rawGyro, 1))
             if tempSamples.count > 64 { tempSamples.removeFirst() }
         }
+        guard temperatureTable.isEmpty else { return }        // the factory table is used instead
         let ts = tempSamples.map(\.t)
         guard let lo = ts.min(), let hi = ts.max(), hi - lo >= 2 else { return }
         let mt = ts.reduce(0, +) / Double(ts.count)
