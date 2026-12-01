@@ -13,9 +13,11 @@ public struct WindowBinding: Codable, Hashable, Sendable {
 /// A template: named slots around the viewer that items drop into.
 public struct SpaceTemplate: Codable, Equatable, Identifiable, Sendable {
     public struct Slot: Codable, Equatable, Sendable {
-        /// Centre (degrees, yaw + right, pitch + up) and width (degrees); height follows 16:9.
+        /// Centre (degrees, yaw + right, pitch + up) and size (as a flat 16:9 panel's `widthDegrees`).
         public var yaw: Double, pitch: Double, widthDegrees: Double
-        public var heightDegrees: Double { widthDegrees * 9 / 16 }
+        /// The angle the slot's flat 16:9 panel spans across (what neighbours line up against).
+        public var angularWidth: Double { widthDegrees }
+        public var heightDegrees: Double { Template.flatHeight(widthDegrees, aspect: 9.0 / 16) }
         public init(yaw: Double, pitch: Double, widthDegrees: Double) {
             self.yaw = yaw; self.pitch = pitch; self.widthDegrees = widthDegrees
         }
@@ -26,16 +28,19 @@ public struct SpaceTemplate: Codable, Equatable, Identifiable, Sendable {
     public var slots: [Slot]
     public init(name: String, slots: [Slot]) { self.name = name; self.slots = slots }
 
-    public static let gap = 2.0
+    /// Flat panels meet edge to edge: no gap.
+    public static let gap = 0.0
 
-    /// `columns` × `rows` cells of `cell` degrees wide (16:9), 2° apart, centred straight ahead.
+    /// `columns` × `rows` flat 16:9 panels of `cell` degrees, edge to edge (each facing the viewer, so
+    /// neighbours share an edge exactly), centred straight ahead.
     public static func grid(name: String, columns: Int, rows: Int, cell: Double) -> SpaceTemplate {
-        let h = cell * 9 / 16
+        let probe = Slot(yaw: 0, pitch: 0, widthDegrees: cell)
+        let stepX = probe.angularWidth + gap, stepY = probe.heightDegrees + gap
         var slots: [Slot] = []
         for r in 0..<rows {
             for c in 0..<columns {
-                let yaw = (Double(c) - Double(columns - 1) / 2) * (cell + gap)
-                let pitch = (Double(rows - 1) / 2 - Double(r)) * (h + gap)
+                let yaw = (Double(c) - Double(columns - 1) / 2) * stepX
+                let pitch = (Double(rows - 1) / 2 - Double(r)) * stepY
                 slots.append(Slot(yaw: yaw, pitch: pitch, widthDegrees: cell))
             }
         }
@@ -47,18 +52,20 @@ public struct SpaceTemplate: Codable, Equatable, Identifiable, Sendable {
     public static let row3 = grid(name: "Row of 3", columns: 3, rows: 1, cell: 40)
     public static let grid2x2 = grid(name: "2×2", columns: 2, rows: 2, cell: 38)
     /// One large screen straight ahead with a smaller one on each side.
-    public static let focus = SpaceTemplate(name: "Focus", slots: [
-        Slot(yaw: -45, pitch: 0, widthDegrees: 28),
-        Slot(yaw: 0, pitch: 0, widthDegrees: 58),
-        Slot(yaw: 45, pitch: 0, widthDegrees: 28),
-    ])
+    public static let focus: SpaceTemplate = {
+        let big = Slot(yaw: 0, pitch: 0, widthDegrees: 58), side = Slot(yaw: 0, pitch: 0, widthDegrees: 30)
+        let x = (big.angularWidth + side.angularWidth) / 2
+        return SpaceTemplate(name: "Focus", slots: [
+            Slot(yaw: -x, pitch: 0, widthDegrees: 30), big, Slot(yaw: x, pitch: 0, widthDegrees: 30),
+        ])
+    }()
     public static let builtIn: [SpaceTemplate] = [.grid3x3, .row3, .grid2x2, .focus]
 
     /// The slot whose area contains the direction (yaw, pitch), or the nearest centre within half a cell.
     public func slot(at yaw: Double, pitch: Double) -> Int? {
         var best: (i: Int, d: Double)?
         for (i, s) in slots.enumerated() {
-            let dx = abs(yaw - s.yaw) / (s.widthDegrees / 2 + Self.gap / 2)
+            let dx = abs(yaw - s.yaw) / (s.angularWidth / 2 + Self.gap / 2)
             let dy = abs(pitch - s.pitch) / (s.heightDegrees / 2 + Self.gap / 2)
             let d = max(dx, dy)
             if d <= 1, d < (best?.d ?? .infinity) { best = (i, d) }
@@ -74,15 +81,33 @@ public struct SpaceTemplate: Codable, Equatable, Identifiable, Sendable {
         var p = item
         p.yaw = s.yaw
         p.pitch = s.pitch
-        p.widthDegrees = min(s.widthDegrees, s.heightDegrees / max(aspect, 0.05))
+        p.curvature = 0
+        // As wide as the slot, or narrower so a portrait item fits the slot's height.
+        var w = s.widthDegrees
+        if Template.flatHeight(w, aspect: aspect) > s.heightDegrees + 1e-9 {
+            w = Template.flatWidth(forHeight: s.heightDegrees, aspect: aspect)
+        }
+        p.widthDegrees = w
         p.slot = i
         return p
     }
 
-    /// The first slot not used by `items`, nearest straight ahead.
+    /// The first slot not used by `items`, nearest straight ahead; the eye-level row first (side by side
+    /// before above or below).
     public func freeSlot(among items: [ScreenPlacement]) -> Int? {
         let used = Set(items.compactMap(\.slot))
-        return slots.indices.filter { !used.contains($0) }
-            .min { hypot(slots[$0].yaw, slots[$0].pitch) < hypot(slots[$1].yaw, slots[$1].pitch) }
+        func cost(_ i: Int) -> Double { hypot(slots[i].yaw, slots[i].pitch * 3) }
+        return slots.indices.filter { !used.contains($0) }.min { cost($0) < cost($1) }
+    }
+}
+
+/// Flat-panel geometry: a flat screen spanning `widthDegrees` across is 2R·tan(w/2) wide and aspect times
+/// that tall, so it spans 2·atan(tan(w/2)·aspect) up.
+public enum Template {
+    public static func flatHeight(_ widthDegrees: Double, aspect: Double) -> Double {
+        2 * atan(tan(widthDegrees / 2 * .pi / 180) * aspect) * 180 / .pi
+    }
+    public static func flatWidth(forHeight h: Double, aspect: Double) -> Double {
+        2 * atan(tan(h / 2 * .pi / 180) / aspect) * 180 / .pi
     }
 }

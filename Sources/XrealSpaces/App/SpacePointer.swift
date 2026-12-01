@@ -1,13 +1,11 @@
 import AppKit
 import XrealSpacesCore
 
-/// The pointer outside the screens, on the glasses.
-///
-/// Push the mouse past an outer edge of a screen and the system pointer is moved onto the glasses' own
-/// display (covered by our view), where its position maps to a direction in the space: the 3D pointer is
-/// drawn there and grabs handles. When it touches a screen's content, the system pointer is put at the
-/// matching spot on that screen. The pointer is never frozen or disassociated: worst case it sits on the
-/// glasses display, from which any edge (or Esc) leads back.
+/// The arrange layer's pointer. Hold Fn (🌐): the Mac's pointer is captured (frozen on the glasses' own,
+/// covered display) and its movement steers a dot through the space, which grabs window bars, corners,
+/// close buttons and the toolbar. Release Fn: the pointer lands on the item under the dot, at that spot.
+/// Outside the layer the pointer is an ordinary Mac pointer; the displays are arranged like the space, so
+/// it crosses to the item in the direction it moves.
 @MainActor
 final class SpacePointer {
     private let space: SpaceController
@@ -17,163 +15,136 @@ final class SpacePointer {
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
     var setGuardEnabled: (Bool) -> Void = { _ in }
+    /// Where the head points (yaw, pitch degrees), for placing the toolbar.
+    var gaze: () -> (yaw: Double, pitch: Double) = { (0, 0) }
 
     private(set) var active = false
     private var monitors: [Any] = []
-    private var push = CGPoint.zero
-    private var lastScreenSource: ScreenSource?
-    private var cursorHidden = false
-    /// Degrees of space per point on the glasses display (yaw across the width, pitch across the height).
-    static let yawRange = 200.0, pitchRange = 110.0
+    private var dir = (yaw: 0.0, pitch: 0.0)
+    private var watchdog: Timer?
+    /// Degrees the dot moves per point of mouse movement.
+    static let degreesPerPoint = 0.06
 
     init(space: SpaceController) { self.space = space }
 
     func start() {
         guard monitors.isEmpty else { return }
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp, .keyDown]
+        let mask: NSEvent.EventTypeMask = [.flagsChanged, .mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp, .keyDown]
         if let g = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] e in
-            MainActor.assumeIsolated { self?.handle(e, local: false) }
+            MainActor.assumeIsolated { _ = self?.handle(e) }
         }) { monitors.append(g) }
         if let l = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] e in
-            MainActor.assumeIsolated { (self?.handle(e, local: true) ?? false) ? nil : e }
+            MainActor.assumeIsolated { (self?.handle(e) ?? false) ? nil : e }
         }) { monitors.append(l) }
     }
 
     func stop() {
-        exitSpace(to: nil)
+        exit()
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
     }
 
     // MARK: Events
 
-    /// Returns true if a local event was consumed.
-    @discardableResult
-    private func handle(_ e: NSEvent, local: Bool) -> Bool {
-        guard let loc = CGEvent(source: nil)?.location else { return false }
-        if e.type == .keyDown {
-            if active, e.keyCode == 53 { exitSpace(to: nil); return true }     // Esc
+    /// Returns true if the event was used (local events are then swallowed).
+    private func handle(_ e: NSEvent) -> Bool {
+        switch e.type {
+        case .flagsChanged:
+            let fn = e.modifierFlags.contains(.function)
+            if fn, !active { enter() } else if !fn, active { exit() }
             return false
+        case .keyDown:
+            if active, e.keyCode == 53 { exit(); return true }          // Esc
+            return false
+        default: break
         }
-        if active {
-            switch e.type {
-            case .leftMouseDown: _ = space.pointerDown(); return local
-            case .leftMouseUp: space.pointerUp(); return local
-            default: break
-            }
-            updateInSpace(at: loc)
-            return local
+        guard active else { return false }
+        switch e.type {
+        case .mouseMoved, .leftMouseDragged:
+            dir.yaw += Double(e.deltaX) * Self.degreesPerPoint
+            dir.pitch = max(-80, min(80, dir.pitch - Double(e.deltaY) * Self.degreesPerPoint))
+            space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
+        case .leftMouseDown: _ = space.pointerDown()
+        case .leftMouseUp: space.pointerUp()
+        default: break
         }
-        // Entering the space by pushing past an edge is gone: edges now cross to the neighbouring item
-        // (displays arranged like the space); the arrange layer is entered with Fn.
-        return false
+        return true
     }
 
-    /// Entering: the pointer is held at an outer edge of a screen's display and keeps pushing outward.
-    private func detectEdgePush(at p: CGPoint, dx: CGFloat, dy: CGFloat) {
-        guard let (src, b) = screenDisplay(containing: p) else { push = .zero; return }
-        lastScreenSource = src
-        let atLeft = p.x <= b.minX + 1, atRight = p.x >= b.maxX - 1, atTop = p.y <= b.minY + 1, atBottom = p.y >= b.maxY - 1
-        var pushing = false
-        if atLeft, dx < 0, !hasNeighbor(b, side: 0) { push.x += dx; pushing = true }
-        if atRight, dx > 0, !hasNeighbor(b, side: 1) { push.x += dx; pushing = true }
-        if atTop, dy < 0, !hasNeighbor(b, side: 2) { push.y += dy; pushing = true }
-        if atBottom, dy > 0, !hasNeighbor(b, side: 3) { push.y += dy; pushing = true }
-        if !pushing { push = .zero; return }
-        guard abs(push.x) > 40 || abs(push.y) > 40,
-              let screen = space.layout.screens.first(where: { $0.source == src }) else { return }
-        // Start just outside the edge we pushed through, at the matching height/position.
-        let u = Double((p.x - b.minX) / b.width), v = Double((p.y - b.minY) / b.height)
-        let a = space.aspect(screen)
-        let halfW = screen.widthDegrees / 2, halfH = screen.heightDegrees(aspect: a) / 2
-        var dxDeg = (u - 0.5) * 2 * halfW, dyDeg = (0.5 - v) * 2 * halfH
-        if push.x < -40 { dxDeg = -halfW - 3 } else if push.x > 40 { dxDeg = halfW + 3 }
-        if push.y < -40 { dyDeg = halfH + 3 } else if push.y > 40 { dyDeg = -halfH - 3 }
-        let ray = screen.surfacePoint(dx: dxDeg, dy: dyDeg)
-        enterSpace(at: ray)
-        push = .zero
-    }
+    // MARK: Entering and leaving the layer
 
-    private func enterSpace(at ray: SIMD3<Double>) {
+    private func enter() {
         guard let gid = glassesDisplay(), CGDisplayIsInMirrorSet(gid) == 0, let win = glassesWindow() else { return }
+        // Start the dot where the pointer is: on an item's display → that spot on the item; else where you look.
+        let loc = CGEvent(source: nil)?.location ?? .zero
+        dir = gaze()
+        for s in space.layout.screens {
+            guard let id = displayFor(s.source) else { continue }
+            let b = CGDisplayBounds(id)
+            guard b.contains(loc) else { continue }
+            let a = space.aspect(s)
+            let hw = s.widthDegrees / 2, hh = s.heightDegrees(aspect: a) / 2
+            // uv → the item's angular coordinates (flat panels: linear in tan).
+            let u = Double((loc.x - b.minX) / b.width), v = Double((loc.y - b.minY) / b.height)
+            let dx: Double, dy: Double
+            if s.isSpherical {
+                dx = (u - 0.5) * 2 * hw; dy = (0.5 - v) * 2 * hh
+            } else {
+                dx = atan((u * 2 - 1) * tan(hw * .pi / 180)) * 180 / .pi
+                dy = atan((1 - v * 2) * tan(hh * .pi / 180)) * 180 / .pi
+            }
+            let p = SpaceGeometry.angles(of: s.surfacePoint(dx: dx, dy: dy))
+            dir = (p.yaw, p.pitch)
+            break
+        }
         active = true
         setGuardEnabled(false)
         win.ignoresMouseEvents = false
         let g = CGDisplayBounds(gid)
-        let (yaw, pitch) = SpaceGeometry.angles(of: ray)
-        let x = g.midX + CGFloat(yaw / Self.yawRange) * g.width
-        let y = g.midY - CGFloat(pitch / Self.pitchRange) * g.height
-        CGWarpMouseCursorPosition(CGPoint(x: min(max(x, g.minX + 2), g.maxX - 2), y: min(max(y, g.minY + 2), g.maxY - 2)))
-        CGAssociateMouseAndMouseCursorPosition(1)
-        if !cursorHidden { CursorVisibility.hide(); cursorHidden = true }
-        space.pointer(ray: ray)
-        Log.info("pointer", String(format: "entered the space at yaw %.1f° pitch %.1f°", yaw, pitch))
-    }
-
-    private func updateInSpace(at p: CGPoint) {
-        guard let gid = glassesDisplay() else { exitSpace(to: nil); return }
-        let g = CGDisplayBounds(gid)
-        guard g.contains(p) else { exitSpace(to: nil); return }      // left the glasses display some other way
-        let yaw = Double((p.x - g.midX) / g.width) * Self.yawRange
-        let pitch = Double((g.midY - p.y) / g.height) * Self.pitchRange
-        let hit = space.pointer(ray: SpaceGeometry.ray(yaw: yaw, pitch: pitch))
-        if case let .content(id, uv) = hit, !space.isDragging,
-           let s = space.layout.screens.first(where: { $0.id == id }) {
-            exitSpace(to: (s, uv))
+        CGWarpMouseCursorPosition(CGPoint(x: g.midX, y: g.midY))
+        CGAssociateMouseAndMouseCursorPosition(0)          // frozen there; movement still arrives as deltas
+        space.beginArranging(gaze: gaze())
+        space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
+        // Never stay captured if the Fn release is missed.
+        watchdog?.invalidate()
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.active else { return }
+                if !NSEvent.modifierFlags.contains(.function) { self.exit() }
+            }
         }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+        Log.info("pointer", String(format: "arrange layer on at yaw %.1f° pitch %.1f°", dir.yaw, dir.pitch))
     }
 
-    /// Leaves the space, optionally landing on a screen at texture coordinates `uv`.
-    func exitSpace(to target: (ScreenPlacement, SIMD2<Double>)?) {
+    /// Leaves the layer; the pointer lands on the item under the dot (or the nearest one).
+    func exit() {
+        watchdog?.invalidate()
+        watchdog = nil
         guard active else { return }
         active = false
-        space.pointerUp()
-        space.pointer(ray: nil)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        let ray = SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch)
+        var landing: (ScreenPlacement, SIMD2<Double>)?
+        if case .content(let id, let uv) = SpaceGeometry.hitTest(ray, screens: space.layout.screens, aspect: space.aspect, includeHandles: false),
+           let s = space.layout.screens.first(where: { $0.id == id }) {
+            landing = (s, uv)
+        } else if let s = space.layout.screens.min(by: { hypot($0.yaw - dir.yaw, $0.pitch - dir.pitch) < hypot($1.yaw - dir.yaw, $1.pitch - dir.pitch) }) {
+            landing = (s, SIMD2(0.5, 0.5))
+        }
+        space.endArranging()
         glassesWindow()?.ignoresMouseEvents = true
-        if cursorHidden { CursorVisibility.show(); cursorHidden = false }
-        var landing: CGPoint?
-        if let (s, uv) = target, let id = displayFor(s.source) {
-            let b = CGDisplayBounds(id)
-            landing = CGPoint(x: b.minX + CGFloat(min(max(uv.x, 0.002), 0.998)) * b.width, y: b.minY + CGFloat(min(max(uv.y, 0.002), 0.998)) * b.height)
-            space.pointerIsOn(s.id)
-        } else if let src = lastScreenSource, let id = displayFor(src) {
-            let b = CGDisplayBounds(id)
-            landing = CGPoint(x: b.midX, y: b.midY)
-        }
-        if let l = landing {
-            CGWarpMouseCursorPosition(l)
-            CGAssociateMouseAndMouseCursorPosition(1)
-            WindowFocus.focusWindow(at: l)
-        }
         setGuardEnabled(true)
-        Log.info("pointer", "left the space\(target != nil ? " onto a screen" : "")")
-    }
-
-    // MARK: Geometry helpers
-
-    private func screenDisplay(containing p: CGPoint) -> (ScreenSource, CGRect)? {
-        for s in space.layout.screens {
-            if let id = displayFor(s.source) {
-                let b = CGDisplayBounds(id)
-                if b.contains(p) || (p.x >= b.minX && p.x <= b.maxX && p.y >= b.minY && p.y <= b.maxY) { return (s.source, b) }
-            }
+        if let (s, uv) = landing, let id = displayFor(s.source) {
+            let b = CGDisplayBounds(id)
+            let p = CGPoint(x: b.minX + CGFloat(min(max(uv.x, 0.002), 0.998)) * b.width,
+                            y: b.minY + CGFloat(min(max(uv.y, 0.002), 0.998)) * b.height)
+            CGWarpMouseCursorPosition(p)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            space.pointerIsOn(s.id)
+            WindowFocus.focusWindow(at: p)
         }
-        return nil
-    }
-
-    /// Whether another active display touches this side (0 left, 1 right, 2 top, 3 bottom).
-    private func hasNeighbor(_ b: CGRect, side: Int) -> Bool {
-        let glasses = glassesDisplay()
-        for d in GlassesLink.activeDisplays() where d.id != glasses {
-            let o = d.bounds
-            if o == b { continue }
-            switch side {
-            case 0: if abs(o.maxX - b.minX) < 2, o.maxY > b.minY, o.minY < b.maxY { return true }
-            case 1: if abs(o.minX - b.maxX) < 2, o.maxY > b.minY, o.minY < b.maxY { return true }
-            case 2: if abs(o.maxY - b.minY) < 2, o.maxX > b.minX, o.minX < b.maxX { return true }
-            default: if abs(o.minY - b.maxY) < 2, o.maxX > b.minX, o.minX < b.maxX { return true }
-            }
-        }
-        return false
+        Log.info("pointer", "arrange layer off")
     }
 }

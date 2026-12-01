@@ -520,11 +520,14 @@ import simd
         let main = screens[0], second = screens[1]
         #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 0, pitch: 0), screens: screens, aspect: a).screen == main.id)
         #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 42, pitch: 2), screens: screens, aspect: a).screen == second.id)
-        let topH = main.heightDegrees(aspect: aspect) / 2
-        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 0, pitch: topH + 1.5), screens: screens, aspect: a) == .moveHandle(screen: main.id))
-        if case .resizeHandle(let id, 1, 0) = SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 20.8, pitch: 0), screens: screens, aspect: a) {
+        let halfH = main.heightDegrees(aspect: aspect) / 2, halfW = main.widthDegrees / 2
+        let bar = Chrome.frame(.bar, halfW: halfW, halfH: halfH, widthDegrees: main.widthDegrees)
+        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 0, pitch: bar.dy), screens: screens, aspect: a) == .moveHandle(screen: main.id))
+        let close = Chrome.frame(.close, halfW: halfW, halfH: halfH, widthDegrees: main.widthDegrees)
+        #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: close.dx, pitch: close.dy), screens: screens, aspect: a) == .close(screen: main.id))
+        if case .resizeHandle(let id, 1, -1) = SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: halfW + 0.4, pitch: -halfH - 0.4), screens: screens, aspect: a) {
             #expect(id == main.id)
-        } else { Issue.record("expected right-edge resize handle of the main screen") }
+        } else { Issue.record("expected the bottom-right corner handle of the main screen") }
         #expect(SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: 170, pitch: 0), screens: screens, aspect: a) == .none)
     }
 
@@ -533,8 +536,8 @@ import simd
         let move = ScreenDrag(hit: .moveHandle(screen: s.id), screens: [s], cursorYaw: 0, cursorPitch: 14)!
         let moved = move.apply(cursorYaw: 10, cursorPitch: 9, aspect: aspect)
         #expect(abs(moved.yaw - 10) < 1e-9 && abs(moved.pitch - -5) < 1e-9)
-        // Drag the right edge 6° outward: width +6, left edge stays at -20.
-        let resize = ScreenDrag(hit: .resizeHandle(screen: s.id, horizontal: 1, vertical: 0), screens: [s], cursorYaw: 21, cursorPitch: 0)!
+        // Drag the bottom-right corner 6° outward: width +6, left edge stays at -20.
+        let resize = ScreenDrag(hit: .resizeHandle(screen: s.id, horizontal: 1, vertical: -1), screens: [s], cursorYaw: 21, cursorPitch: 0)!
         let r = resize.apply(cursorYaw: 27, cursorPitch: 0, aspect: aspect)
         #expect(abs(r.widthDegrees - 46) < 1e-9 && abs((r.yaw - r.widthDegrees / 2) - -20) < 1e-9)
     }
@@ -871,7 +874,7 @@ import simd
         let left = ScreenPlacement(source: .mainDisplay, yaw: 0, widthDegrees: 40)
         let moving = ScreenPlacement(source: .virtual(0), yaw: 43.5, pitch: 1.2, widthDegrees: 40)
         let s = LayoutSnap.snapMove(moving, others: [left], aspect: a)
-        #expect(abs(s.yaw - 42) < 1e-9, "edge to edge with a 2° gap: \(s.yaw)")
+        #expect(abs(s.yaw - 40) < 1e-9, "edge to edge: \(s.yaw)")
         #expect(abs(s.pitch) < 1e-9, "same row: \(s.pitch)")
     }
 
@@ -879,7 +882,7 @@ import simd
         let below = ScreenPlacement(source: .mainDisplay, yaw: 0, widthDegrees: 40)        // 22.5° tall
         let moving = ScreenPlacement(source: .virtual(0), yaw: 2.5, pitch: 25.5, widthDegrees: 40)
         let s = LayoutSnap.snapMove(moving, others: [below], aspect: a)
-        #expect(abs(s.yaw) < 1e-9 && abs(s.pitch - 24.5) < 1e-9, "\(s.yaw) \(s.pitch)")      // 11.25 + 2 + 11.25
+        #expect(abs(s.yaw) < 1e-9 && abs(s.pitch - 22.5) < 1e-9, "\(s.yaw) \(s.pitch)")      // 11.25 + 11.25
         let far = LayoutSnap.snapMove(ScreenPlacement(source: .virtual(0), yaw: 97.4, pitch: -31.6), others: [below], aspect: a)
         #expect(far.yaw == 97 && far.pitch == -32)
     }
@@ -892,8 +895,8 @@ import simd
         #expect(t.slots[4].yaw == 0 && t.slots[4].pitch == 0)
         for i in t.slots.indices { for j in t.slots.indices where i < j {
             let a = t.slots[i], b = t.slots[j]
-            let apartX = abs(a.yaw - b.yaw) >= (a.widthDegrees + b.widthDegrees) / 2 + 1.99
-            let apartY = abs(a.pitch - b.pitch) >= (a.heightDegrees + b.heightDegrees) / 2 + 1.99
+            let apartX = abs(a.yaw - b.yaw) >= (a.angularWidth + b.angularWidth) / 2 - 1e-9
+            let apartY = abs(a.pitch - b.pitch) >= (a.heightDegrees + b.heightDegrees) / 2 - 1e-9
             #expect(apartX || apartY, "slots \(i) and \(j) overlap")
         } }
     }
@@ -905,10 +908,13 @@ import simd
         #expect(t.slot(at: 0, pitch: 80) == nil)
         let item = ScreenPlacement(source: .virtual(0), yaw: 7, pitch: 9, widthDegrees: 50)
         let landscape = t.place(item, inSlot: 5, aspect: 9.0 / 16)
-        #expect(landscape.yaw == 38 && landscape.pitch == 0 && landscape.widthDegrees == 36 && landscape.slot == 5)
+        #expect(landscape.yaw == t.slots[5].yaw && landscape.pitch == 0 && landscape.widthDegrees == 36 && landscape.slot == 5)
+        #expect(landscape.curvature == 0)
         let portrait = t.place(item, inSlot: 5, aspect: 16.0 / 9)
-        #expect(abs(portrait.heightDegrees(aspect: 16.0 / 9) - t.slots[5].heightDegrees) < 1e-9)
+        #expect(abs(portrait.heightDegrees(aspect: 16.0 / 9) - t.slots[5].heightDegrees) < 1e-6)
         #expect(t.freeSlot(among: [landscape]) == 4)
+        let centre = t.place(item, inSlot: 4, aspect: 9.0 / 16)
+        #expect([3, 5].contains(t.freeSlot(among: [centre])!), "beside the centre before above or below")
     }
 }
 
@@ -937,5 +943,28 @@ import simd
         #expect(o[0] == CGPoint(x: 0, y: 0))
         #expect(o[1]!.x == 1728)                                            // touching the MacBook's right edge
         #expect(o[2]!.y + 1080 == o[0]!.y)                                  // directly above, touching
+    }
+}
+
+
+/// Flat panels facing the viewer, one panel-angle apart, share an edge exactly ("parallel, together").
+@Suite struct FacetTests {
+    @Test func neighboursInTheGridShareEdges() {
+        let t = SpaceTemplate.grid3x3
+        func flat(_ i: Int) -> ScreenPlacement {
+            t.place(ScreenPlacement(source: .virtual(i), distance: 1.5), inSlot: i, aspect: 9.0 / 16)
+        }
+        let centre = flat(4), right = flat(5), above = flat(1)
+        let h = centre.widthDegrees / 2, v = centre.heightDegrees(aspect: 9.0 / 16) / 2
+        // The centre's right edge and the right panel's left edge are the same line in space.
+        for dy in [-v, 0, v] {
+            let a = centre.surfacePoint(dx: h, dy: dy), b = right.surfacePoint(dx: -h, dy: dy)
+            #expect(simd_distance(a, b) < 1e-3, "right edge at dy \(dy): \(simd_distance(a, b)) m apart")
+        }
+        // The centre's top edge and the upper panel's bottom edge.
+        for dx in [-h, 0, h] {
+            let a = centre.surfacePoint(dx: dx, dy: v), b = above.surfacePoint(dx: dx, dy: -v)
+            #expect(simd_distance(a, b) < 1e-3, "top edge at dx \(dx): \(simd_distance(a, b)) m apart")
+        }
     }
 }

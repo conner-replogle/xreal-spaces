@@ -1,3 +1,4 @@
+import Metal
 import simd
 import XrealSpacesCore
 
@@ -12,9 +13,32 @@ struct SceneScreen {
     var aspect: Double = 9.0 / 16
 }
 
+/// A piece of chrome drawn from a distance field on a flat quad facing the viewer.
+struct SceneChrome {
+    enum Shape { case fill(radius: Float), outline(radius: Float), cornerArc(side: Int) }
+    var placement: ScreenPlacement
+    /// Height / width of the quad.
+    var aspect: Double
+    var shape: Shape
+    var color: SIMD4<Float>
+}
+
+/// A UI panel (glass toolbar, window list) drawn from a premultiplied BGRA texture.
+struct ScenePanel {
+    var placement: ScreenPlacement
+    var aspect: Double
+    var texture: MTLTexture
+    /// Corner radius as a fraction of the width.
+    var radius: Float
+}
+
 /// Everything the renderer draws in one frame (built on the main thread, read on the render thread).
 struct SceneState {
     var screens: [SceneScreen] = []
+    /// Arrange layer: slot ghosts and item chrome (behind the panels), panels, and the pointer dot (on top).
+    var chrome: [SceneChrome] = []
+    var panels: [ScenePanel] = []
+    var pointerDot: SceneChrome?
     var showHandles = false
     var hover: SpaceHit = .none
     var dragging = false

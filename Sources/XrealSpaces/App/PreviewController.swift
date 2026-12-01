@@ -423,6 +423,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         case .none: hover = "empty space"
         case .content(let id, let uv): hover = String(format: "screen %@ content (%.2f, %.2f)", name(id), uv.x, uv.y)
         case .moveHandle(let id): hover = "move bar of \(name(id))"
+        case .close(let id): hover = "close button of \(name(id))"
         case .resizeHandle(let id, let h, let v): hover = "resize \(["left", "", "right"][h + 1])\(h != 0 && v != 0 ? "-" : "")\(["bottom", "", "top"][v + 1]) edge of \(name(id))"
         }
         lines.append("POINTER  \(space.cursor == nil ? "outside view" : hover)\(space.isDragging ? "  [dragging]" : "")")

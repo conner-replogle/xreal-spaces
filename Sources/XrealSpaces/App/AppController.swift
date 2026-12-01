@@ -27,8 +27,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         p.glassesDisplay = { [weak self] in self?.glassesTarget() }
         p.glassesWindow = { [weak self] in self?.glassesWindow }
         p.setGuardEnabled = { [weak self] on in self?.cursorGuard.paused = !on }
+        p.gaze = { [weak self] in
+            guard let self else { return (0, 0) }
+            let f = self.tracker.pose(at: CACurrentMediaTime()).pose.orientation.act(SIMD3(0, 0, -1))
+            return SpaceGeometry.angles(of: f)
+        }
         return p
     }()
+    private let windowPlacer = WindowPlacer()
     private var headUpdateTimer: Timer?
     private var preview: PreviewController?
     private let settingsWindow = SettingsWindowController()
@@ -187,14 +193,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.seeThroughEnabled = settings.seeThrough
         space.lookToFocusEnabled = settings.lookToFocus
         space.gridPlacement = settings.gridPlacement
-        if !UserDefaults.standard.bool(forKey: "sphereLayoutIntroduced") {
-            // Screens on a sphere (2026-12-01): curved screens are sphere patches; the earlier flat test is undone once.
-            UserDefaults.standard.set(true, forKey: "sphereLayoutIntroduced")
-            if space.layout.screens.contains(where: { !$0.isSpherical }) {
-                space.setCurvature(1)
-                settings.space = space.layout
-                settings.save()
-            }
+        if !UserDefaults.standard.bool(forKey: "flatGridIntroduced2") {
+            // The redesign (2026-12-01): flat panels edge to edge in a template, once.
+            UserDefaults.standard.set(true, forKey: "flatGridIntroduced2")
+            space.setCurvature(0)
+            space.arrangeInTemplate()
+            settings.space = space.layout
+            settings.save()
         }
         space.aspectProvider = { [weak self] s in
             guard let self else { return 9.0 / 16 }
@@ -217,6 +222,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             }
         }
         space.onLookFocus = { [weak self] s in self?.focusScreen(s) }
+        // The arrange layer (hold Fn): toolbar, window picker, templates, closing items.
+        let ui = ArrangeUI(device: device)
+        ui.listWindows = { [weak self] in
+            WindowPlacer.openWindows(excluding: Set(self?.space.layout.screens.compactMap(\.window) ?? []))
+        }
+        ui.onAction = { [weak self] action in self?.arrangeAction(action) }
+        space.ui = ui
+        space.template = SpaceTemplate.builtIn.first { $0.name == settings.templateName } ?? .grid3x3
+        space.onCloseItem = { [weak self] item in self?.closeItem(item) }
+        windowPlacer.displays = { [weak self] in
+            guard let self else { return [] }
+            return self.space.layout.screens.compactMap { s in
+                guard let b = s.window, let id = self.displayID(for: s.source) else { return nil }
+                return (s.id, b, id)
+            }
+        }
         imu.onSample = { [tracker, recorder, hostLink] s, t in
             tracker.ingest(s, hostTime: t)
             if hostLink.isRunning {
@@ -487,6 +508,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         startWatchdog()
         startHeadUpdates()
         spacePointer.start()
+        windowPlacer.start()
         scheduleHostRender()
         if settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
             statusMessage = "Calibrating: set the glasses down for 3 seconds once"
@@ -581,6 +603,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     private func stopGlasses() {
         glassesSession = false
+        windowPlacer.stop()
+        windowPlacer.releaseAll(to: CGMainDisplayID())
         removeGlassesView()
         if !screensWanted { destroyDisplays() }
     }
@@ -992,6 +1016,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         case .mainDisplay: return mirrorSourceID()
         case .virtual(let i): return i < displays.displayIDs.count ? displays.displayIDs[i] : nil
         }
+    }
+
+    // MARK: Arrange layer actions
+
+    private func arrangeAction(_ action: ArrangeUI.Action) {
+        switch action {
+        case .addWindow(let w):
+            // A virtual display shaped like the window (points, HiDPI), and the window pinned onto it.
+            let width = max(800, min(3840, Int(w.size.width) / 2 * 2)), height = max(500, min(2160, Int(w.size.height) / 2 * 2))
+            let item = ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0,
+                                       resolution: VirtualResolution(width: width, height: height), window: w.binding)
+            space.add(item)
+            let id = space.layout.screens.last?.id
+            Log.info("space", "added \(w.binding.appName) — \(w.binding.title) (\(width)x\(height))")
+            // Pin once its display exists.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                if let id { self?.windowPlacer.pin(item: id, window: w) }
+            }
+        case .addScreen:
+            space.add(ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0, resolution: .landscape1080))
+        case .nextTemplate:
+            let all = SpaceTemplate.builtIn
+            let next = all[((all.firstIndex { $0.name == space.template.name } ?? -1) + 1) % all.count]
+            settings.templateName = next.name
+            settings.save()
+            space.template = next
+            space.arrangeInTemplate()
+        case .recenter:
+            tracker.recenter()
+        }
+    }
+
+    /// The close button: a window goes back to the Mac's screen; virtual screens and windows leave the space.
+    private func closeItem(_ item: ScreenPlacement) {
+        if item.window != nil { windowPlacer.release(item: item.id, to: CGMainDisplayID()) }
+        space.remove(item.id)
+        Log.info("space", "removed \(item.window.map { "\($0.appName) — \($0.title)" } ?? "\(item.source)")")
     }
 
     // MARK: Actions

@@ -213,6 +213,30 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         render(drawable: update.drawable, targetTime: update.targetPresentationTimestamp)
     }
 
+    /// A flat quad mesh for chrome and panels (small: rebuilt per frame).
+    private func quad(_ p: ScreenPlacement, aspect: Double) -> (MTLBuffer, Int)? {
+        var flat = p
+        flat.curvature = 0
+        let m = flat.mesh(aspect: aspect, segments: 1)
+        return makeBuffer(m).map { ($0, m.count) }
+    }
+
+    private func drawChrome(_ c: SceneChrome, enc: MTLRenderCommandEncoder, mvp: simd_float4x4) {
+        guard let b = quad(c.placement, aspect: c.aspect) else { return }
+        var u: Uniforms
+        switch c.shape {
+        case .fill(let r): u = Uniforms(mvp: mvp, tint: c.color, radius: r, aspect: Float(c.aspect), hasTexture: 2)
+        case .outline(let r): u = Uniforms(mvp: mvp, tint: c.color, radius: r, aspect: Float(c.aspect), hasTexture: 4)
+        case .cornerArc(let side): u = Uniforms(mvp: mvp, tint: c.color, radius: 0.30, aspect: 1, hasTexture: 3, pad: Int32(side))
+        }
+        enc.setRenderPipelineState(pipeline)
+        enc.setVertexBuffer(b.0, offset: 0, index: 0)
+        enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+        enc.setFragmentTexture(dummyTexture, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: b.1)
+    }
+
     private func makeBuffer<T>(_ items: [T]) -> MTLBuffer? {
         guard !items.isEmpty else { return nil }
         return items.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }
@@ -327,25 +351,18 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
                 meshCache = meshCache.filter { live.contains($0.key) }
             }
 
-            // Overlays: handles and the space pointer.
-            var overlay: [ColoredVertex] = []
-            if scene.showHandles {
-                for s in scene.screens where s.alpha > 0.05 {
-                    let a = (s.textureIndex < textureCount ? source?.aspect(for: s.textureIndex) : nil) ?? s.aspect
-                    overlay += OverlayGeometry.handles(for: s.placement, aspect: a, hover: scene.hover, dragging: scene.dragging)
-                }
+            // Arrange layer: chrome (slot ghosts, window bars, close buttons, corner arcs), panels, pointer.
+            for c in scene.chrome { drawChrome(c, enc: enc, mvp: anchored) }
+            for p in scene.panels {
+                guard let b = quad(p.placement, aspect: p.aspect) else { continue }
+                var u = Uniforms(mvp: anchored, tint: SIMD4(1, 1, 1, 1), radius: p.radius, aspect: Float(p.aspect), hasTexture: 1, pad: 1)
+                enc.setVertexBuffer(b.0, offset: 0, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentTexture(p.texture, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: b.1)
             }
-            if let c = scene.cursor {
-                let d = scene.screens.map(\.placement.distance).min() ?? 1.5
-                overlay += OverlayGeometry.cursor(yaw: c.yaw, pitch: c.pitch, distance: d * 0.97)
-            }
-            if let b = makeBuffer(overlay) {
-                enc.setRenderPipelineState(solidPipeline)
-                var m = anchored
-                enc.setVertexBuffer(b, offset: 0, index: 0)
-                enc.setVertexBytes(&m, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: overlay.count)
-            }
+            if let dot = scene.pointerDot { drawChrome(dot, enc: enc, mvp: anchored) }
         }
         enc.endEncoding()
         // Host render: the pose this frame was drawn from, as the record over the top two rows.

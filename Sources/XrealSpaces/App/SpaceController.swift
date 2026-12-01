@@ -24,6 +24,15 @@ final class SpaceController {
     var lookToFocusEnabled = true
     /// Dragged screens snap into line (LayoutSnap); off = free placement.
     var gridPlacement = true
+    /// The arrange layer (Fn held): chrome on every item, glass toolbar, slot ghosts while dragging.
+    private(set) var arranging = false
+    var template: SpaceTemplate = .grid3x3 { didSet { ui?.templateName = template.name; publish() } }
+    /// The toolbar and window picker (set by the app; needs a Metal device for its textures).
+    var ui: ArrangeUI?
+    /// An item's close button was clicked (the app removes it, returning a window to the Mac first).
+    var onCloseItem: ((ScreenPlacement) -> Void)?
+    private var uiHover: ArrangeUI.Element?
+    private var dropSlot: Int?
 
     // See-through fade and look-to-focus dwell.
     private(set) var fade: Float = 1
@@ -90,6 +99,52 @@ final class SpaceController {
         onLayoutChanged?(layout, false)
     }
 
+    // MARK: Arrange layer
+
+    func beginArranging(gaze: (yaw: Double, pitch: Double)) {
+        arranging = true
+        ui?.open(gaze: gaze)
+        publish()
+    }
+
+    func endArranging() {
+        if drag != nil { pointerUp() }
+        arranging = false
+        ui?.close()
+        uiHover = nil
+        cursor = nil
+        hover = .none
+        publish()
+    }
+
+    /// Adds an item in the template's next free slot (or straight ahead).
+    func add(_ item: ScreenPlacement) {
+        var p = item
+        p.distance = sphereRadius
+        if let i = template.freeSlot(among: layout.screens) { p = template.place(p, inSlot: i, aspect: aspect(p)) }
+        var l = layout
+        l.screens.append(p)
+        setLayout(l)
+    }
+
+    /// Puts every item into the template's slots, nearest to straight ahead first (extra items stay free).
+    func arrangeInTemplate() {
+        var l = layout
+        let order = l.screens.indices.sorted { hypot(l.screens[$0].yaw, l.screens[$0].pitch) < hypot(l.screens[$1].yaw, l.screens[$1].pitch) }
+        for i in l.screens.indices { l.screens[i].slot = nil }
+        for i in order {
+            guard let slot = template.freeSlot(among: l.screens) else { break }
+            l.screens[i] = template.place(l.screens[i], inSlot: slot, aspect: aspect(l.screens[i]))
+        }
+        setLayout(l)
+    }
+
+    func remove(_ id: UUID) {
+        var l = layout
+        l.screens.removeAll { $0.id == id }
+        setLayout(l)
+    }
+
     // MARK: Pointer (space cursor)
 
     /// The pointer moved to a direction in the anchored frame (nil = left the space).
@@ -102,13 +157,28 @@ final class SpaceController {
         if let d = drag {
             if let s = layout.screens.first(where: { $0.id == d.screen }) {
                 var moved = d.apply(cursorYaw: a.yaw, cursorPitch: a.pitch, aspect: aspect(s), wholeDegrees: gridPlacement)
-                if gridPlacement, d.kind == .move {
+                moved.slot = nil
+                dropSlot = nil
+                if d.kind == .move, arranging, let i = template.slot(at: a.yaw, pitch: a.pitch),
+                   !layout.screens.contains(where: { $0.id != s.id && $0.slot == i }) {
+                    dropSlot = i                                   // over a free slot: it drops in there
+                    moved = template.place(moved, inSlot: i, aspect: aspect(s))
+                } else if gridPlacement, d.kind == .move {
                     moved = LayoutSnap.snapMove(moved, others: layout.screens.filter { $0.id != s.id }, aspect: aspect)
                 }
                 updateScreen(moved)
             }
             return hover
         }
+        if arranging, let e = ui?.hit(ray) {
+            uiHover = e
+            ui?.setHover(e)
+            hover = .none
+            publish()
+            return .none
+        }
+        uiHover = nil
+        ui?.setHover(nil)
         hover = SpaceGeometry.hitTest(ray, screens: layout.screens, aspect: aspect)
         publish()
         return hover
@@ -116,7 +186,16 @@ final class SpaceController {
 
     /// Press: starts a move/resize drag if over a handle. Returns true if the press was used.
     func pointerDown() -> Bool {
-        guard let c = cursor, let d = ScreenDrag(hit: hover, screens: layout.screens, cursorYaw: c.yaw, cursorPitch: c.pitch) else { return false }
+        if arranging, let e = uiHover { ui?.press(e); publish(); return true }
+        if arranging, case .close(let id) = hover, let s = layout.screens.first(where: { $0.id == id }) {
+            hover = .none
+            onCloseItem?(s)
+            return true
+        }
+        // In the arrange layer the whole item is a handle.
+        var hit = hover
+        if arranging, case .content(let id, _) = hover { hit = .moveHandle(screen: id) }
+        guard let c = cursor, let d = ScreenDrag(hit: hit, screens: layout.screens, cursorYaw: c.yaw, cursorPitch: c.pitch) else { return false }
         drag = d
         // Bring the dragged screen to the front (drawn last, wins hit tests).
         if let i = layout.screens.firstIndex(where: { $0.id == d.screen }) {
@@ -130,6 +209,7 @@ final class SpaceController {
     func pointerUp() {
         guard drag != nil else { return }
         drag = nil
+        dropSlot = nil
         publish()
         onLayoutChanged?(layout, false)
     }
@@ -192,7 +272,61 @@ final class SpaceController {
         s.hover = hover
         s.dragging = drag != nil
         s.cursor = cursor
+        if arranging || alwaysShowHandles { buildChrome(into: &s) }
+        if arranging, let c = cursor {
+            let dot = ScreenPlacement(source: .mainDisplay, yaw: c.yaw, pitch: c.pitch, distance: 1.0, widthDegrees: 0.8, curvature: 0)
+            s.pointerDot = SceneChrome(placement: dot, aspect: 1, shape: .fill(radius: 0.5), color: SIMD4(1, 1, 1, 0.92))
+        }
         lock.withLock { snapshot = s }
+    }
+
+    /// The arrange layer's visionOS-style chrome: slot ghosts while dragging, and per item a window bar,
+    /// close button and corner arcs (brighter when hovered or dragged).
+    private func buildChrome(into s: inout SceneState) {
+        if drag != nil, arranging {
+            for (i, slot) in template.slots.enumerated() {
+                let p = ScreenPlacement(source: .mainDisplay, yaw: slot.yaw, pitch: slot.pitch, distance: sphereRadius * 1.002,
+                                        widthDegrees: slot.widthDegrees, curvature: 0)
+                let lit = i == dropSlot
+                s.chrome.append(SceneChrome(placement: p, aspect: 9.0 / 16, shape: .fill(radius: 0.02),
+                                            color: SIMD4(0.55, 0.7, 1, lit ? 0.16 : 0.05)))
+                s.chrome.append(SceneChrome(placement: p, aspect: 9.0 / 16, shape: .outline(radius: 0.02),
+                                            color: SIMD4(0.8, 0.88, 1, lit ? 0.9 : 0.35)))
+            }
+        }
+        for item in layout.screens {
+            let a = aspect(item)
+            let halfW = item.widthDegrees / 2, halfH = item.heightDegrees(aspect: a) / 2
+            let dragged = drag?.screen == item.id
+            func element(_ part: Chrome.Part) -> (ScreenPlacement, Double) {
+                let f = Chrome.frame(part, halfW: halfW, halfH: halfH, widthDegrees: item.widthDegrees)
+                let point = item.surfacePoint(dx: f.dx, dy: f.dy, push: 0.01)
+                let dir = SpaceGeometry.angles(of: point)
+                let q = ScreenPlacement(source: .mainDisplay, yaw: dir.yaw, pitch: dir.pitch, distance: simd_length(point),
+                                        widthDegrees: f.w, curvature: 0)
+                return (q, tan(f.h / 2 * .pi / 180) / tan(f.w / 2 * .pi / 180))
+            }
+            let barHot = dragged || hover == .moveHandle(screen: item.id)
+            let (bar, barAspect) = element(.bar)
+            s.chrome.append(SceneChrome(placement: bar, aspect: barAspect, shape: .fill(radius: Float(barAspect / 2)),
+                                        color: SIMD4(1, 1, 1, barHot ? 0.92 : 0.5)))
+            if !dragged, let icon = ui?.closeIcon {
+                let (close, ca) = element(.close)
+                let hot = hover == .close(screen: item.id)
+                s.panels.append(ScenePanel(placement: close, aspect: ca, texture: icon, radius: 0.5))
+                if hot {
+                    s.chrome.append(SceneChrome(placement: close, aspect: ca, shape: .outline(radius: 0.5), color: SIMD4(1, 1, 1, 0.9)))
+                }
+            }
+            for side in [-1, 1] {
+                let (corner, _) = element(.corner(side))
+                let hot: Bool = { if case .resizeHandle(let id, let h, _) = hover { return id == item.id && h == side }; return false }()
+                let resizing: Bool = { if case .resize(let h, _)? = drag?.kind { return dragged && h == side }; return false }()
+                s.chrome.append(SceneChrome(placement: corner, aspect: 1, shape: .cornerArc(side: side),
+                                            color: SIMD4(1, 1, 1, hot || resizing ? 0.95 : 0.45)))
+            }
+        }
+        if arranging, let ui { s.panels += ui.panels() }
     }
 
     /// Thread-safe: the scene for the render thread, with per-view extras applied.

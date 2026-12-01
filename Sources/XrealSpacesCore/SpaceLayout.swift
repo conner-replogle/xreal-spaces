@@ -45,9 +45,11 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
     public var slot: Int?
 
     public init(id: UUID = UUID(), source: ScreenSource, yaw: Double = 0, pitch: Double = 0, distance: Double = 1.5,
-                widthDegrees: Double = 40, curvature: Double = 1, resolution: VirtualResolution? = nil) {
+                widthDegrees: Double = 40, curvature: Double = 1, resolution: VirtualResolution? = nil,
+                window: WindowBinding? = nil, slot: Int? = nil) {
         self.id = id; self.source = source; self.yaw = yaw; self.pitch = pitch; self.distance = distance
         self.widthDegrees = widthDegrees; self.curvature = curvature; self.resolution = resolution
+        self.window = window; self.slot = slot
     }
 
     /// Rotation that takes the screen's local frame (centred straight ahead) to its place.
@@ -62,13 +64,21 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
     /// Vertical angle the screen spans for a content aspect (height / width).
     public func heightDegrees(aspect: Double) -> Double {
         if isSpherical { return widthDegrees * aspect }
-        let w = distance * widthDegrees * .pi / 180          // arc length ≈ physical width
-        return 2 * atan(w * aspect / 2 / distance) * 180 / .pi
+        // Flat: `widthDegrees` is the angle it spans; physically 2R·tan(w/2) wide, aspect times that tall.
+        return Template.flatHeight(widthDegrees, aspect: aspect)
     }
 
     /// Triangle-strip mesh (positions in the anchored frame, uv 0…1).
     public func mesh(aspect: Double, segments: Int = 48) -> [ScreenVertex] {
         if isSpherical { return sphereMesh(aspect: aspect, columns: segments, rows: max(8, segments / 2)) }
+        if curvature < 0.01 {
+            // A flat panel facing the viewer: corners at ±R·tan(w/2), ±R·tan(w/2)·aspect on the plane z = −R.
+            let x = distance * tan(widthDegrees / 2 * .pi / 180), y = x * aspect, q = orientation
+            return [(-x, y, 0.0, 0.0), (-x, -y, 0, 1), (x, y, 1, 0), (x, -y, 1, 1)].map { px, py, u, v in
+                let p = q.act(SIMD3(px, py, -distance))
+                return ScreenVertex(position: SIMD4(Float(p.x), Float(p.y), Float(p.z), 1), uv: SIMD2(Float(u), Float(v)))
+            }
+        }
         var l = ScreenLayout()
         l.radius = distance
         l.screenSpanDegrees = widthDegrees
@@ -113,6 +123,13 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
             let dx = atan2(d.x, -d.z) * 180 / .pi, dy = asin(max(-1, min(1, d.y))) * 180 / .pi
             let hw = widthDegrees / 2, hh = heightDegrees(aspect: aspect) / 2
             return (dx, dy, SIMD2((dx + hw) / (2 * hw), (hh - dy) / (2 * hh)))
+        }
+        if curvature < 0.01 {
+            // Flat: angles from the centre; texture coordinates linear across the panel's surface.
+            let tx = d.x / -d.z, ty = d.y / -d.z
+            let dx = atan(tx) * 180 / .pi, dy = atan(ty) * 180 / .pi
+            let hx = tan(widthDegrees / 2 * .pi / 180), hy = tan(heightDegrees(aspect: aspect) / 2 * .pi / 180)
+            return (dx, dy, SIMD2((tx / hx + 1) / 2, (1 - ty / hy) / 2))
         }
         let halfW = widthDegrees / 2
         // Horizontal: azimuth on a cylinder, or the flat-plane equivalent, blended by curvature.
@@ -182,15 +199,17 @@ public enum SpaceHit: Equatable, Sendable {
     case none
     /// On the screen's content, at texture coordinates `uv`.
     case content(screen: UUID, uv: SIMD2<Double>)
-    /// On the grab bar above the screen (drag to move).
+    /// On the window bar below the screen (drag to move).
     case moveHandle(screen: UUID)
-    /// On an edge or corner (drag to resize).
+    /// On a corner handle (drag to resize).
     case resizeHandle(screen: UUID, horizontal: Int, vertical: Int)   // -1 left/bottom, +1 right/top, 0 none
+    /// On the close button beside the window bar.
+    case close(screen: UUID)
 
     public var screen: UUID? {
         switch self {
         case .none: return nil
-        case .content(let s, _), .moveHandle(let s), .resizeHandle(let s, _, _): return s
+        case .content(let s, _), .moveHandle(let s), .resizeHandle(let s, _, _), .close(let s): return s
         }
     }
 }
@@ -229,17 +248,13 @@ public enum SpaceGeometry {
                 continue
             }
             guard includeHandles else { continue }
-            if p.dy > halfH + barGap, p.dy < halfH + barGap + barHeight, abs(p.dx) < halfW * barWidthFraction {
-                move = .moveHandle(screen: s.id)
-                continue
-            }
-            let m = handleMargin
-            if abs(p.dx) <= halfW + m, abs(p.dy) <= halfH + m {
-                let h = p.dx > halfW ? 1 : (p.dx < -halfW ? -1 : 0)
-                let v = p.dy > halfH ? 1 : (p.dy < -halfH ? -1 : 0)
-                let outside = hypot(max(0, abs(p.dx) - halfW), max(0, abs(p.dy) - halfH))
-                if resize == nil || outside < resize!.1 {
-                    resize = (.resizeHandle(screen: s.id, horizontal: h, vertical: v), outside)
+            if let part = Chrome.part(at: (p.dx, p.dy), halfW: halfW, halfH: halfH, widthDegrees: s.widthDegrees) {
+                switch part {
+                case .bar: move = .moveHandle(screen: s.id)
+                case .close: move = .close(screen: s.id)
+                case .corner(let h):
+                    let outside = hypot(max(0, abs(p.dx) - halfW), max(0, abs(p.dy) - halfH))
+                    if resize == nil || outside < resize!.1 { resize = (.resizeHandle(screen: s.id, horizontal: h, vertical: -1), outside) }
                 }
             }
         }
@@ -305,7 +320,8 @@ public struct ScreenDrag: Sendable {
 /// Grid placement: a dragged screen snaps into line with the others (edge to edge with a gap, rows,
 /// columns, matching edges) when it comes within `reach`; otherwise its centre lands on a `step` grid.
 public enum LayoutSnap {
-    public static let gap = 2.0, reach = 4.0, step = 1.0
+    /// Flat panels snap edge to edge (no gap), so neighbours form one continuous surface.
+    public static let gap = 0.0, reach = 4.0, step = 1.0
 
     /// Yaw (degrees) from a screen's centre to the middle of its left/right edge, at its own pitch.
     public static func halfYaw(_ s: ScreenPlacement) -> Double {
