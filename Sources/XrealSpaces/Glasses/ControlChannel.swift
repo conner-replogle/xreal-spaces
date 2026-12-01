@@ -46,11 +46,6 @@ final class ControlChannel {
         send(cmd.rawValue, body: ControlCodec.setBody(value), completion: completion)
     }
 
-    /// Re-anchors the glasses' own canvas in front of the current head direction (verified on the 1S).
-    func recenterGlasses(completion: @escaping (ControlCodec.Response) -> Void = { _ in }) {
-        send(ControlCommand.nativeRecenter.rawValue, body: ControlCodec.actionBody(), completion: completion)
-    }
-
     /// Sends and waits (bounded) — for use during app termination.
     func setAndWait(_ cmd: ControlCommand, _ value: UInt32, timeout: TimeInterval = 0.6) {
         let sem = DispatchSemaphore(value: 0)

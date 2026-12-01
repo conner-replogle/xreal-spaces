@@ -51,41 +51,6 @@ if let v = value("--bias-gate").flatMap(Double.init) { base.tuning.biasStillThre
 if let v = value("--bias-tau").flatMap(Double.init) { base.tuning.biasTau = v }
 if flag("--ideal") { base.glasses = .ideal; base.laptop = .ideal; base.laptop.rateHz = 400 }
 
-// Glasses-anchored car mode: xreal-sim --anchored-car [--scenario car|carLooking] [--margin 6] [--recenter-delay 0.06]
-//   [--no-compensate] [--yaw-only-recenter] [--duration 120]
-if flag("--anchored-car") {
-    var c = AnchoredCarSimulator.Config()
-    c.pipeline.tuning = base.tuning
-    if let v = value("--margin").flatMap(Double.init) { c.controller.margin = v }
-    if let v = value("--recenter-delay").flatMap(Double.init) { c.glassesRecenterDelay = v }
-    if let v = value("--trigger").flatMap(Double.init) { c.controller.triggerFraction = v }
-    if let v = value("--interval").flatMap(Double.init) { c.controller.minInterval = v }
-    if let v = value("--steady").flatMap(Double.init) { c.controller.steadyTime = v }
-    if let v = value("--reply-delay").flatMap(Double.init) { c.replyDelay = v }
-    if flag("--yaw-only-recenter") { c.recenterIncludesPitch = false }
-    let kinds = (value("--scenario") ?? "car,carLooking").split(separator: ",").compactMap { MotionScenario.Kind(rawValue: String($0)) }
-    for kind in kinds {
-        let truth = MotionScenario(kind: kind, duration: duration, seed: seed).generate()
-        if flag("--reanchor") {
-            var sp = AnchoredSpaceController.Config()
-            if let v = value("--yaw-thr").flatMap(Double.init) { sp.yawThreshold = v }
-            if let v = value("--pitch-thr").flatMap(Double.init) { sp.pitchThreshold = v }
-            if let v = value("--max-speed").flatMap(Double.init) { sp.maxHeadSpeed = v }
-            if let v = value("--steady").flatMap(Double.init) { sp.steadyTime = v }
-            let r = AnchoredCarSimulator.runReanchoring(truth: truth, config: c, space: sp, full3D: flag("--full3d"), contentAware: flag("--content-aware"))
-            print("\(kind.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) 3D re-anchor \(r)")
-            continue
-        }
-        for comp in flag("--no-compensate") ? [false] : [false, true] {
-            var cc = c
-            cc.compensate = comp
-            let r = AnchoredCarSimulator.run(truth: truth, config: cc)
-            print("\(kind.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) \(comp ? "car mode   " : "plain glass") \(r)")
-        }
-    }
-    exit(0)
-}
-
 // Replay a real recording: xreal-sim --replay path [--car] [--latency …] [--pred …]
 if let path = value("--replay") {
     do {

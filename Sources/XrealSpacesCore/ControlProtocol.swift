@@ -12,13 +12,10 @@ public enum ControlCommand: UInt16, Sendable {
     case deviceID = 0x2729
     case keyStateChange = 0x272E
     case displayInputMode = 0x2822       // 0 regular, 1 SBS
-    case getUltraWide = 0x2825
-    case setUltraWide = 0x2826           // 1S: glasses re-advertise as 3840x1080 (32:9) when on
-    case nativeRecenter = 0x2827
-    case buttonsDisabled = 0x2829
+    case getAspect = 0x286A
+    case setAspect = 0x286B              // the picture's shape slot; the 1S's own 16:10 (1920x1200) is 4
     case setSpatialMode = 0x282C         // 0 Anchor, 1 Follow, 2 Side View, 3 UltraWide
     case getSpatialMode = 0x28B5
-    case spatialRecenter = 0x28B6
     case getStabilizer = 0x28A6
     case setStabilizer = 0x28A7
 }

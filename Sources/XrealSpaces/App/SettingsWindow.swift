@@ -82,11 +82,6 @@ struct SettingsView: View {
 
     private var displayTab: some View {
         Form {
-            Picker("Mode", selection: Binding(get: { m.s.outputMode }, set: { v in m.set { $0.outputMode = v } })) {
-                Text("Host render — screens anywhere, held still by the glasses (firmware 2.1+)").tag(OutputMode.hostRender)
-                Text("Mac-tracked 3D — screens anywhere, our tracking only").tag(OutputMode.macTracked)
-                Text("Glasses-anchored — the glasses hold one wide canvas").tag(OutputMode.glassesAnchored)
-            }
             Picker("Layout", selection: Binding(get: { m.layoutName }, set: { name in
                 if let p = m.layouts.first(where: { $0.name == name }) { m.actions?.chooseLayout(p); m.refresh() }
             })) {
@@ -111,14 +106,6 @@ struct SettingsView: View {
 
     private var trackingTab: some View {
         Form {
-            LabeledContent("Latency compensation") {
-                HStack {
-                    Slider(value: Binding(get: { m.s.extraPrediction * 1000 }, set: { v in m.set { $0.extraPrediction = (v / 2).rounded() * 2 / 1000 } }), in: 0...50)
-                    Text("\(Int(m.s.extraPrediction * 1000)) ms").monospacedDigit().frame(width: 52)
-                }
-            }
-            Text("Shake your head gently and adjust until the screens hold still (also ⌃⌥← / ⌃⌥→ while wearing the glasses).")
-                .font(.caption).foregroundStyle(.secondary)
             Picker("Tracking filter", selection: Binding(get: { m.s.classicFilter }, set: { v in m.set { $0.classicFilter = v } })) {
                 Text("Kalman (new)").tag(false)
                 Text("Classic").tag(true)
@@ -127,12 +114,6 @@ struct SettingsView: View {
             Toggle("Car mode — cancel car turns and bumps with the MacBook's motion sensors",
                    isOn: Binding(get: { m.s.motionMode == .vehicle }, set: { v in m.set { $0.motionMode = v ? .vehicle : .world } }))
             if m.s.motionMode == .vehicle {
-                LabeledContent("Car turn strength") {
-                    HStack {
-                        Slider(value: Binding(get: { m.s.carCompensationStrength * 100 }, set: { v in m.set { $0.carCompensationStrength = (v / 5).rounded() * 5 / 100 } }), in: 70...130)
-                        Text("\(Int(m.s.carCompensationStrength * 100))%").monospacedDigit().frame(width: 52)
-                    }
-                }
                 Text("Keep the MacBook on a seat or console, not on your lap.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Level") {
@@ -163,8 +144,6 @@ struct SettingsView: View {
             }
             Text("Calibration happens automatically whenever the glasses rest still for 3 seconds; it is saved and reused.")
                 .font(.caption).foregroundStyle(.secondary)
-            Toggle("Steady screens (extra smoothing; adds a little lag)",
-                   isOn: Binding(get: { m.s.smoothingMinCutoff != nil }, set: { v in m.set { $0.smoothingMinCutoff = v ? 1.2 : nil } }))
         }
     }
 

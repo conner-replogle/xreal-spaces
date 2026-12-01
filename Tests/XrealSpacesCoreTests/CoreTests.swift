@@ -413,50 +413,6 @@ import simd
     }
 }
 
-@Suite struct FlatLayoutTests {
-    @Test func twoScreensFillUltrawideHalves() {
-        // 3840x1080 canvas, two 16:9 screens: each fills exactly one half.
-        let m = FlatLayout.sideBySide(aspects: [9.0 / 16, 9.0 / 16], canvasAspect: 3840.0 / 1080)
-        #expect(abs(m[0][0].position.x - -1) < 1e-5 && abs(m[0][2].position.x - 0) < 1e-5)
-        #expect(abs(m[1][0].position.x - 0) < 1e-5 && abs(m[1][2].position.x - 1) < 1e-5)
-        #expect(abs(m[0][0].position.y - 1) < 1e-5 && abs(m[0][1].position.y - -1) < 1e-5)
-    }
-
-    @Test func tallerScreenIsPillarboxed() {
-        // MacBook 16:10.3 content in a 16:9 slot: full height, narrower than the slot, centred.
-        let m = FlatLayout.sideBySide(aspects: [2234.0 / 3456, 9.0 / 16], canvasAspect: 3840.0 / 1080)
-        let left = m[0][0].position.x, right = m[0][2].position.x
-        #expect(abs(m[0][0].position.y - 1) < 1e-5)
-        #expect(right - left < 1 && abs((left + right) / 2 - -0.5) < 1e-5)
-    }
-}
-
-@Suite struct CanvasPanTests {
-    @Test func carTurnSlidesPicture() {
-        var p = CanvasPan()
-        p.glassesRecentered(carHeading: 0.1, headYawRelativeToCar: 0)
-        // Car turns 4° left: picture must slide 4° left inside the world-anchored canvas.
-        #expect(abs(p.offset(carHeading: 0.1 + 4 * .pi / 180) - 4 * .pi / 180) < 1e-12)
-    }
-
-    @Test func recenterWhileLookingIntoTheTurnDoesNotOvercompensate() {
-        var p = CanvasPan()
-        let deg = Double.pi / 180
-        // After 6° of car turn the passenger looks 5° left (into the turn) and the glasses recenter there.
-        p.glassesRecentered(carHeading: 6 * deg, headYawRelativeToCar: 5 * deg)
-        // Canvas centre is now 5° left of car-forward, so the picture must sit 5° right inside it.
-        #expect(abs(p.offset(carHeading: 6 * deg) - -5 * deg) < 1e-12)
-    }
-
-    @Test func insetLeavesRoomToSlide() {
-        let m = FlatLayout.sideBySide(aspects: [9.0 / 16, 9.0 / 16], canvasAspect: 3840.0 / 1080, inset: 0.1)
-        #expect(abs(m[0][0].position.x - -0.8) < 1e-5)
-        #expect(abs(m[1][2].position.x - 0.8) < 1e-5)
-    }
-}
-
-/// Regression tests for the anchoring quality measured by the simulator (defaults chosen with xreal-sim).
-/// Thresholds have headroom over the tuned results; a failure means a change made anchoring worse.
 @Suite struct SimulatorTests {
     func run(_ kind: MotionScenario.Kind, car: Bool = false, ideal: Bool = false, duration: Double = 30) -> AnchorMetrics {
         let truth = MotionScenario(kind: kind, duration: duration).generate()
@@ -746,37 +702,6 @@ import simd
     }
 }
 
-@Suite struct AnchoredCarDebug {
-    @Test func trace() {
-        guard ProcessInfo.processInfo.environment["ANCHOR_DEBUG"] != nil else { return }
-        let truth = MotionScenario(kind: .car, duration: 30).generate()
-        var c = AnchoredCarSimulator.Config()
-        c.controller.minInterval = 0.25; c.controller.steadyTime = 0.1; c.replyDelay = 0.06
-        AnchoredCarSimulator.debugTrace = { print("DBG " + $0) }
-        _ = AnchoredCarSimulator.run(truth: truth, config: c)
-        AnchoredCarSimulator.debugTrace = nil
-    }
-}
-
-@Suite struct AnchoredCarTests {
-    /// The 3D re-anchoring design keeps car-fixed content steady in a car, including while looking around,
-    /// and is far better than plain glasses anchoring.
-    @Test func reanchoringHoldsContentInACar() {
-        for kind in [MotionScenario.Kind.car, .carLooking] {
-            let truth = MotionScenario(kind: kind, duration: 60).generate()
-            var c = AnchoredCarSimulator.Config()
-            let r = AnchoredCarSimulator.runReanchoring(truth: truth, config: c, full3D: true)
-            c.compensate = false
-            let plain = AnchoredCarSimulator.run(truth: truth, config: c)
-            print("SIM anchored \(kind.rawValue): re-anchoring \(r)\n                plain glasses \(plain)")
-            #expect(r.metrics.jitterRMS < 8 && r.metrics.maxError < 300 && r.maxJump < 150)
-            #expect(r.metrics.maxError < plain.metrics.maxError / 10)
-        }
-    }
-}
-
-/// Host render encoders against golden bytes printed by the reference C encoder
-/// (pablo-collantes/xreal-spatial-desk tools/linux/desk/hostrender.c, proven on a 1S; Fixtures/hostrender-golden.txt).
 @Suite struct HostRenderTests {
     static let golden: [String: String] = {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

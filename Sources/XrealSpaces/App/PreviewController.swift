@@ -403,7 +403,7 @@ final class PreviewController: NSObject, NSWindowDelegate, SpaceViewInputDelegat
         let gaze = SpaceGeometry.angles(of: head.act(SIMD3(0, 0, -1)))
         lines.append(String(format: "HEAD  yaw %+6.1f°  pitch %+5.1f°   (%@)", gaze.yaw, gaze.pitch, headPopup.titleOfSelectedItem ?? ""))
         if let s = settings {
-            lines.append("MODE  \(["hostRender": "host render", "macTracked": "Mac-tracked 3D", "glassesAnchored": "glasses-anchored"][s.outputMode.rawValue] ?? "")  ·  motion \(s.motionMode.rawValue)  ·  latency \(Int(s.extraPrediction * 1000)) ms")
+            lines.append("MODE  \("host render")  ·  motion \(s.motionMode.rawValue)  ·  latency \(Int(s.extraPrediction * 1000)) ms")
             lines.append(String(format: "      level  pitch %+.1f°  roll %+.1f°", s.levelPitch, s.levelRoll))
             lines.append("      look-to-focus \(s.lookToFocus ? "on" : "off")  ·  see-through \(s.seeThrough ? "on" : "off")\(space.isFadedOut ? "  [faded: looking down]" : "")")
         }

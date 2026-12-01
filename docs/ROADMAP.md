@@ -23,7 +23,7 @@ XREAL Nebula for Mac (One series unsupported), XRealDesk (Air series only), Bree
 Top user complaints across these apps: stuck cursor, jitter with several screens, drifting desktops,
 windows not restored, reconnect failures. Our cursor guard, window rescue, drift fixes and simulator target these.
 
-## Host render (default display mode, Dec 2026)
+## Host render (the only display mode, Dec 2026)
 
 The glasses' X1 late-warps what we draw (method from pablo-collantes/xreal-spatial-desk, proven there on a 1S
 with firmware 2.1.0). We render every screen in 3D from our head pose into a 1920x1200@60 frame, write that
@@ -34,8 +34,10 @@ canvas and no recentering, and our render latency drops out. Encoders match the 
 decodes. The glasses' own log (0x2828 → 169.254.2.10:51989) tells us whether they are holding the picture.
 
 - [x] Encoders, pose stream, scene mode on/off, crash recovery, 60 Hz 1920x1200, factory FOV (0x271F)
-- [ ] Hardware test: needs glasses firmware 2.1.0+ (the user's 1S reported 1.8.1). Older firmware
-      falls back to Glasses-anchored; `--force-host-render` overrides the check.
+- [x] Engages on the 1S with firmware 2.1.0 (2026-12-01): scene 1 with the remote tracker, 1000 poses/s.
+- Removed: the glasses-anchored canvas, Mac-tracked mode, every kind of glasses recentering, the car
+  slide/re-anchor code and its simulator, latency tuning and smoothing. Older firmware is refused with a
+  message (`--force-host-render` overrides the check).
 
 ## Phase 1 — Simulator (in progress)
 

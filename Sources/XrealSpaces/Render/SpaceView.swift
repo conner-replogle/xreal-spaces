@@ -33,13 +33,6 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     private var _diagonalFOV = 52.0
     private var _poseProvider: ((Double) -> simd_quatd)?
     private var _sceneProvider: ((Double) -> SceneState)?
-    private var _flat = false
-    /// Flat mode: fraction of the canvas width kept free on each side (given the canvas width in px),
-    /// and the current horizontal slide of the picture in pixels. Called on the render thread.
-    var flatInsetProvider: ((Double) -> Double)?
-    var flatPanProvider: (() -> Double)?
-    /// Flat side-by-side composition (glasses-anchored mode): no head pose, screens fill the canvas.
-    var flat: Bool { get { configLock.withLock { _flat } } set { configLock.withLock { _flat = newValue } } }
     var source: TextureSource? { get { configLock.withLock { _source } } set { configLock.withLock { _source = newValue } } }
     var diagonalFOV: Double { get { configLock.withLock { _diagonalFOV } } set { configLock.withLock { _diagonalFOV = newValue } } }
     /// Head orientation for a target present time (CACurrentMediaTime clock).
@@ -83,9 +76,6 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
 
     private struct MeshKey: Equatable { var placement: ScreenPlacement; var aspect: Double }
     private var meshCache: [UUID: (key: MeshKey, buffer: MTLBuffer, count: Int)] = [:]
-    private struct FlatKey: Equatable { var aspects: [Double]; var canvasAspect: Double; var inset: Double }
-    private var flatKey: FlatKey?
-    private var flatBuffers: [(MTLBuffer, Int)] = []
     private lazy var gridBuffer: (MTLBuffer, Int)? = {
         let g = OverlayGeometry.roomGrid()
         return g.withUnsafeBytes { raw in device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, g.count) } }
@@ -220,7 +210,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     private func render(drawable: CAMetalDrawable, targetTime: CFTimeInterval) {
         guard inflight.wait(timeout: .now() + 0.004) == .success else { return }
         guard let cmd = queue.makeCommandBuffer() else { inflight.signal(); return }
-        let (source, diagonalFOV, poseProvider, sceneProvider, flat) = configLock.withLock { (_source, _diagonalFOV, _poseProvider, _sceneProvider, _flat) }
+        let (source, poseProvider, sceneProvider) = configLock.withLock { (_source, _poseProvider, _sceneProvider) }
         let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
 
         // Refresh mipmapped copies of any screen whose content changed (GPU blit + mip generation).
@@ -292,9 +282,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
 
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentSamplerState(sampler, index: 0)
-        if flat {
-            drawFlat(enc: enc, textures: textures, aspect: aspect, width: Double(size.width), source: source)
-        } else {
+        do {
             for s in scene.screens {
                 let tex = s.textureIndex < textures.count ? textures[s.textureIndex] : nil
                 let a = (s.textureIndex < textureCount ? source?.aspect(for: s.textureIndex) : nil) ?? s.aspect
@@ -408,28 +396,6 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
                 Log.info("render", String(format: "GPU per frame: mean %.2f ms, max %.2f ms; frames with texture updates: %d", gMean * 1000, gMax * 1000, blits))
             }
             frameCounter = 0; cpuAccum = 0; statsStart = now
-        }
-    }
-
-    /// Glasses-anchored mode: the screens side by side, flat, filling the canvas the glasses anchor.
-    private func drawFlat(enc: MTLRenderCommandEncoder, textures: [MTLTexture?], aspect: Double, width: Double, source: TextureSource?) {
-        var vp = matrix_identity_float4x4
-        if let pan = flatPanProvider?(), pan != 0 { vp.columns.3.x = Float(pan * 2 / width) }
-        let inset = flatInsetProvider?(width) ?? 0
-        let count = textures.count
-        let key = FlatKey(aspects: (0..<count).map { source?.aspect(for: $0) ?? 9.0 / 16 }, canvasAspect: aspect, inset: inset)
-        if key != flatKey {
-            flatKey = key
-            flatBuffers = FlatLayout.sideBySide(aspects: key.aspects, canvasAspect: aspect, inset: inset).compactMap { m in makeBuffer(m).map { ($0, m.count) } }
-        }
-        for (i, (buffer, n)) in flatBuffers.enumerated() {
-            let tex = i < textures.count ? textures[i] : nil
-            var u = Uniforms(mvp: vp, tint: SIMD4(1, 1, 1, 1), edgeSoftness: 0.004, hasTexture: tex == nil ? 0 : 1)
-            enc.setVertexBuffer(buffer, offset: 0, index: 0)
-            enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-            enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
-            enc.setFragmentTexture(tex ?? dummyTexture, index: 0)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: n)
         }
     }
 }
