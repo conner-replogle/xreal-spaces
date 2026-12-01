@@ -36,6 +36,8 @@ final class SpacePointer {
     private var pending: (dir: (yaw: Double, pitch: Double), hit: SpaceHit)?
     /// Mouse events to ignore after entering: the warp onto the glasses' display arrives as one huge delta.
     private var settle = 0
+    /// The app in front before the layer (it gets the focus back if the pointer lands nowhere).
+    private var previousApp: NSRunningApplication?
 
     /// Degrees the dot moves per point of mouse movement; push needed past an outer edge (points);
     /// movement that turns a press on a window into a drag (degrees).
@@ -223,7 +225,12 @@ final class SpacePointer {
         let g = CGDisplayBounds(gid)
         CGWarpMouseCursorPosition(CGPoint(x: g.midX, y: g.midY))
         CGAssociateMouseAndMouseCursorPosition(0)          // frozen there; movement still arrives as deltas
-        CursorVisibility.hide()                            // macOS draws it above every window, ours included
+        // macOS draws the pointer above every window, and the app in front re-shows it as it moves: while
+        // arranging, we are the app in front and hide it ourselves.
+        previousApp = NSWorkspace.shared.frontmostApplication
+        NSApp.activate(ignoringOtherApps: true)
+        NSCursor.hide()
+        CursorVisibility.hide()
         space.beginArranging(gaze: gaze())
         space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
         Log.info("pointer", String(format: "arrange layer on at yaw %.1f° pitch %.1f°", dir.yaw, dir.pitch))
@@ -240,6 +247,7 @@ final class SpacePointer {
         active = false
         pending = nil
         CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
         CursorVisibility.show()
         var landing: (ScreenPlacement, SIMD2<Double>)?
         if let (id, uv) = target, let s = space.layout.screens.first(where: { $0.id == id }) {
@@ -261,8 +269,11 @@ final class SpacePointer {
             CGWarpMouseCursorPosition(p)
             CGAssociateMouseAndMouseCursorPosition(1)
             space.pointerIsOn(s.id)
-            WindowFocus.focusWindow(at: p)
+            WindowFocus.focusWindow(at: p)                 // the window landed on is in front again
+        } else {
+            previousApp?.activate()
         }
+        previousApp = nil
         Log.info("pointer", "arrange layer off")
     }
 }
