@@ -25,7 +25,7 @@ final class SpacePointer {
     /// The item the pointer is on (the Mac pointer, outside the layer).
     var lastItemID: UUID? { lastItem }
     /// Something else put the pointer on an item (look-to-focus).
-    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; push = 0; lastWarp = CACurrentMediaTime() }
+    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; push = 0; expected = (p, CACurrentMediaTime()) }
     var glassesDisplay: () -> CGDirectDisplayID? = { nil }
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
@@ -56,7 +56,7 @@ final class SpacePointer {
 
     /// Degrees the dot moves per point of mouse movement; push needed past an outer edge (points);
     /// movement that turns a press on a window into a drag (degrees).
-    static let degreesPerPoint = 0.06, pushToEnter = 250.0, dragThreshold = 0.8
+    static let degreesPerPoint = 0.06, pushToEnter = 320.0, dragThreshold = 0.8
 
     init(space: SpaceController) { self.space = space }
 
@@ -179,13 +179,16 @@ final class SpacePointer {
 
     // MARK: Rising out at an outer edge
 
-    /// When we last moved the pointer ourselves: events already in flight then still carry the old position.
+    /// Where we last put the pointer, and when: events already in flight still carry the old position, so
+    /// until one arrives near the new spot (or a moment passes) the others are ignored.
+    private var expected: (at: CGPoint, time: Double)?
     private var lastWarp = 0.0
-    static let warpSettle = 0.05
+    private var lastPushTime = 0.0
 
     private func warp(_ p: CGPoint) {
         CGWarpMouseCursorPosition(p)
         lastWarp = CACurrentMediaTime()
+        expected = (p, lastWarp)
     }
 
     /// Where the pointer was last on an item (global point) and which item: crossings are worked out from it.
@@ -197,9 +200,12 @@ final class SpacePointer {
     /// item next to it in that direction, at the matching spot. With nothing there it is held at the edge,
     /// and pushing on past it rises into the arrange layer.
     private func detectPush(dx: Double, dy: Double, tearing window: PickerWindow? = nil) {
-        // Just moved the pointer: ignore the events queued before it (they'd look like leaving by an edge).
-        if CACurrentMediaTime() - lastWarp < Self.warpSettle { return }
         guard let loc = CGEvent(source: nil)?.location else { return }
+        // Just moved the pointer: ignore events still from before it (they'd look like leaving by an edge).
+        if let e = expected {
+            if hypot(loc.x - e.at.x, loc.y - e.at.y) > 120, CACurrentMediaTime() - e.time < 0.25 { return }
+            expected = nil
+        }
         let here = item(at: loc)
         let prev: (ScreenPlacement, CGRect)? = lastItem.flatMap { id in
             space.layout.screens.first { $0.id == id }.flatMap { s in shownRect(s).map { (s, $0) } }
@@ -311,6 +317,10 @@ final class SpacePointer {
     }
 
     private func accumulate(side: Int, amount: Double, at loc: CGPoint, tearing window: PickerWindow?) {
+        // A sustained push: a pause starts it over (a bump against an edge doesn't rise into the layer).
+        let now = CACurrentMediaTime()
+        if now - lastPushTime > 0.3 { push = 0 }
+        lastPushTime = now
         if side != pushSide { push = 0; pushSide = side }
         push += amount
         guard push > Self.pushToEnter else { return }
