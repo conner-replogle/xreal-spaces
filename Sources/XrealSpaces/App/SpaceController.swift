@@ -274,8 +274,11 @@ final class SpaceController {
         s.cursor = cursor
         if arranging || alwaysShowHandles { buildChrome(into: &s) }
         if arranging, let c = cursor {
-            let dot = ScreenPlacement(source: .mainDisplay, yaw: c.yaw, pitch: c.pitch, distance: 1.0, widthDegrees: 0.8, curvature: 0)
-            s.pointerDot = SceneChrome(placement: dot, aspect: 1, shape: .fill(radius: 0.5), color: SIMD4(1, 1, 1, 0.92))
+            // A white dot with a dark ring: visible over light and dark content.
+            let ring = ScreenPlacement(source: .mainDisplay, yaw: c.yaw, pitch: c.pitch, distance: 1.0, widthDegrees: 1.5, curvature: 0)
+            s.chrome.append(SceneChrome(placement: ring, aspect: 1, shape: .fill(radius: 0.5), color: SIMD4(0.05, 0.05, 0.07, 0.75)))
+            let dot = ScreenPlacement(source: .mainDisplay, yaw: c.yaw, pitch: c.pitch, distance: 0.999, widthDegrees: 1.1, curvature: 0)
+            s.pointerDot = SceneChrome(placement: dot, aspect: 1, shape: .fill(radius: 0.5), color: SIMD4(1, 1, 1, 0.95))
         }
         lock.withLock { snapshot = s }
     }

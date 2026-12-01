@@ -20,6 +20,8 @@ final class SpacePointer {
 
     private(set) var active = false
     private var monitors: [Any] = []
+    private var tap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
     private var dir = (yaw: 0.0, pitch: 0.0)
     private var watchdog: Timer?
     /// Degrees the dot moves per point of mouse movement.
@@ -28,6 +30,8 @@ final class SpacePointer {
     init(space: SpaceController) { self.space = space }
 
     func start() {
+        if startTap() { return }
+        // Without the Accessibility permission there is no event tap: fall back to event monitors.
         guard monitors.isEmpty else { return }
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .mouseMoved, .leftMouseDragged, .leftMouseDown, .leftMouseUp, .keyDown]
         if let g = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] e in
@@ -42,7 +46,73 @@ final class SpacePointer {
         exit()
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
+        if let src = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+        tap = nil
+        tapSource = nil
     }
+
+    // MARK: Event tap (sees Fn and the mouse whichever app is in front; swallows them while arranging)
+
+    private func startTap() -> Bool {
+        guard tap == nil else { return true }
+        let types: [CGEventType] = [.flagsChanged, .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                                    .rightMouseDown, .rightMouseUp, .scrollWheel, .keyDown]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+        let callback: CGEventTapCallBack = { _, type, event, info in
+            guard let info else { return Unmanaged.passUnretained(event) }
+            let me = Unmanaged<SpacePointer>.fromOpaque(info).takeUnretainedValue()
+            let keep = MainActor.assumeIsolated { me.tapped(type, event) }
+            return keep ? Unmanaged.passUnretained(event) : nil
+        }
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                        eventsOfInterest: mask, callback: callback,
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            Log.info("pointer", "no event tap (Accessibility permission?); using event monitors")
+            return false
+        }
+        let src = CFMachPortCreateRunLoopSource(nil, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+        tap = t
+        tapSource = src
+        return true
+    }
+
+    /// Returns false to swallow the event.
+    private func tapped(_ type: CGEventType, _ e: CGEvent) -> Bool {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+            return true
+        case .flagsChanged:
+            let fn = e.flags.contains(.maskSecondaryFn)
+            // Only Fn on its own: Fn with another modifier, or a key held, is something else.
+            let others: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+            if fn, !active, e.flags.intersection(others).isEmpty { enter(); return false }
+            if !fn, active { exit(); return false }
+            return true
+        case .keyDown:
+            if active { if e.getIntegerValueField(.keyboardEventKeycode) == 53 { exit() }; return false }  // Esc leaves
+            return true
+        default: break
+        }
+        guard active else { return true }
+        switch type {
+        case .mouseMoved, .leftMouseDragged:
+            let dx = Double(e.getIntegerValueField(.mouseEventDeltaX)), dy = Double(e.getIntegerValueField(.mouseEventDeltaY))
+            dir.yaw += dx * Self.degreesPerPoint
+            dir.pitch = max(-80, min(80, dir.pitch - dy * Self.degreesPerPoint))
+            space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
+        case .leftMouseDown: _ = space.pointerDown()
+        case .leftMouseUp: space.pointerUp()
+        default: break
+        }
+        return false                                       // nothing reaches other apps while arranging
+    }
+
+    /// Fn held right now (hardware state).
+    private static var fnHeld: Bool { CGEventSource.flagsState(.combinedSessionState).contains(.maskSecondaryFn) }
 
     // MARK: Events
 
@@ -75,34 +145,15 @@ final class SpacePointer {
 
     private func enter() {
         guard let gid = glassesDisplay(), CGDisplayIsInMirrorSet(gid) == 0, let win = glassesWindow() else { return }
-        // Start the dot where the pointer is: on an item's display → that spot on the item; else where you look.
-        let loc = CGEvent(source: nil)?.location ?? .zero
+        // The dot starts where you look (always in view).
         dir = gaze()
-        for s in space.layout.screens {
-            guard let id = displayFor(s.source) else { continue }
-            let b = CGDisplayBounds(id)
-            guard b.contains(loc) else { continue }
-            let a = space.aspect(s)
-            let hw = s.widthDegrees / 2, hh = s.heightDegrees(aspect: a) / 2
-            // uv → the item's angular coordinates (flat panels: linear in tan).
-            let u = Double((loc.x - b.minX) / b.width), v = Double((loc.y - b.minY) / b.height)
-            let dx: Double, dy: Double
-            if s.isSpherical {
-                dx = (u - 0.5) * 2 * hw; dy = (0.5 - v) * 2 * hh
-            } else {
-                dx = atan((u * 2 - 1) * tan(hw * .pi / 180)) * 180 / .pi
-                dy = atan((1 - v * 2) * tan(hh * .pi / 180)) * 180 / .pi
-            }
-            let p = SpaceGeometry.angles(of: s.surfacePoint(dx: dx, dy: dy))
-            dir = (p.yaw, p.pitch)
-            break
-        }
         active = true
         setGuardEnabled(false)
-        win.ignoresMouseEvents = false
+        win.ignoresMouseEvents = tap != nil              // the tap swallows clicks; monitors need the window
         let g = CGDisplayBounds(gid)
         CGWarpMouseCursorPosition(CGPoint(x: g.midX, y: g.midY))
         CGAssociateMouseAndMouseCursorPosition(0)          // frozen there; movement still arrives as deltas
+        CursorVisibility.hide()                            // macOS draws it above every window, ours included
         space.beginArranging(gaze: gaze())
         space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
         // Never stay captured if the Fn release is missed.
@@ -110,7 +161,7 @@ final class SpacePointer {
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.active else { return }
-                if !NSEvent.modifierFlags.contains(.function) { self.exit() }
+                if !Self.fnHeld { self.exit() }
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -125,6 +176,7 @@ final class SpacePointer {
         guard active else { return }
         active = false
         CGAssociateMouseAndMouseCursorPosition(1)
+        CursorVisibility.show()
         let ray = SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch)
         var landing: (ScreenPlacement, SIMD2<Double>)?
         if case .content(let id, let uv) = SpaceGeometry.hitTest(ray, screens: space.layout.screens, aspect: space.aspect, includeHandles: false),
