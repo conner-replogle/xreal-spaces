@@ -156,8 +156,13 @@ final class SpacePointer {
         CursorVisibility.hide()                            // macOS draws it above every window, ours included
         space.beginArranging(gaze: gaze())
         space.pointer(ray: SpaceGeometry.ray(yaw: dir.yaw, pitch: dir.pitch))
-        // Never stay captured if the Fn release is missed.
+        // Never stay captured if the Fn release is missed. With the event tap, the tap itself sees the
+        // release (it swallows Fn's events, so macOS's own modifier state never shows Fn held: don't ask it).
         watchdog?.invalidate()
+        guard tap == nil else {
+            Log.info("pointer", String(format: "arrange layer on at yaw %.1f° pitch %.1f°", dir.yaw, dir.pitch))
+            return
+        }
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.active else { return }
