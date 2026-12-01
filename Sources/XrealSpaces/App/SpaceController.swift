@@ -38,7 +38,7 @@ final class SpaceController {
     nonisolated(unsafe) private var snapshot = SceneState()
 
     init(layout: SpaceLayoutPreset) {
-        self.layout = Self.onSurface(layout, curved: 2)
+        self.layout = Self.onSphere(layout)
         publish()
     }
 
@@ -56,24 +56,11 @@ final class SpaceController {
 
     func aspect(_ s: ScreenPlacement) -> Double { aspectProvider?(s) ?? s.resolution?.aspect ?? 9.0 / 16 }
 
-    /// The surface curved screens lie on (curvature value: 1 sphere, 2 cylinder with cones).
-    var curvedSurface = 2.0 {
-        didSet {
-            guard curvedSurface != oldValue else { return }
-            layout = Self.onSurface(layout, curved: curvedSurface)
-            publish()
-            onLayoutChanged?(layout, false)
-        }
-    }
-
-    /// Every screen on one surface: the same distance (the first screen's); curved screens on `curved`.
-    static func onSurface(_ preset: SpaceLayoutPreset, curved: Double) -> SpaceLayoutPreset {
+    /// Every screen on one sphere: the same distance (the first screen's), curved screens as sphere patches.
+    static func onSphere(_ preset: SpaceLayoutPreset) -> SpaceLayoutPreset {
         var p = preset
         let r = p.screens.first?.distance ?? 1.5
-        for i in p.screens.indices {
-            p.screens[i].distance = r
-            if p.screens[i].curvature >= 0.5 { p.screens[i].curvature = curved }
-        }
+        for i in p.screens.indices { p.screens[i].distance = r }
         return p
     }
 
@@ -81,7 +68,7 @@ final class SpaceController {
     var sphereRadius: Double { layout.screens.first?.distance ?? 1.5 }
 
     func setLayout(_ preset: SpaceLayoutPreset) {
-        let preset = Self.onSurface(preset, curved: curvedSurface)
+        let preset = Self.onSphere(preset)
         let structural = preset.virtualCount != layout.virtualCount || preset.hasMain != layout.hasMain
             || (0..<preset.virtualCount).contains { preset.resolution(ofVirtual: $0) != layout.resolution(ofVirtual: $0) }
         layout = preset
@@ -97,9 +84,8 @@ final class SpaceController {
         publish()
     }
 
-    /// Curved (on the chosen surface) or flat.
-    func setCurved(_ on: Bool) {
-        for i in layout.screens.indices { layout.screens[i].curvature = on ? curvedSurface : 0 }
+    func setCurvature(_ c: Double) {
+        for i in layout.screens.indices { layout.screens[i].curvature = c }
         publish()
         onLayoutChanged?(layout, false)
     }

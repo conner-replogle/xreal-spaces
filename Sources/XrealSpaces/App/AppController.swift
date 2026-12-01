@@ -156,12 +156,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.seeThroughEnabled = settings.seeThrough
         space.lookToFocusEnabled = settings.lookToFocus
         space.gridPlacement = settings.gridPlacement
-        space.curvedSurface = settings.screenSurface
         if !UserDefaults.standard.bool(forKey: "sphereLayoutIntroduced") {
             // Screens on a sphere (2026-12-01): curved screens are sphere patches; the earlier flat test is undone once.
             UserDefaults.standard.set(true, forKey: "sphereLayoutIntroduced")
             if space.layout.screens.contains(where: { !$0.isSpherical }) {
-                space.setCurved(true)
+                space.setCurvature(1)
                 settings.space = space.layout
                 settings.save()
             }
@@ -838,7 +837,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             let v = try SpaceView(frame: frame, device: device)
             v.source = self
             v.diagonalFOV = settings.diagonalFOV
-            v.gridSurface = settings.screenSurface >= 1.5 ? .lampshade : .sphere
             v.sceneProvider = { [space, showReferenceGrid] _ in space.scene(roomGrid: showReferenceGrid.withLock { $0 }) }
             do {
                 // The frame spans the displays' real angle (1920x1200: tanY = tanX * 1200 / 1920); the record
@@ -1024,8 +1022,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     @objc private func toggleCurved() {
-        let curved = (space.layout.screens.first?.curvature ?? 1) > 0
-        space.setCurved(!curved)
+        let curved = space.layout.screens.first?.curvature ?? 1 > 0
+        space.setCurvature(curved ? 0 : 1)
     }
 
     func applyFilterChoice() {
@@ -1316,8 +1314,6 @@ extension AppController: SettingsActions {
         space.lookToFocusEnabled = settings.lookToFocus
         space.seeThroughEnabled = settings.seeThrough
         space.gridPlacement = settings.gridPlacement
-        space.curvedSurface = settings.screenSurface
-        (glassesWindow?.contentView as? SpaceView)?.gridSurface = settings.screenSurface >= 1.5 ? .lampshade : .sphere
         publishSourceSnapshot()
     }
 

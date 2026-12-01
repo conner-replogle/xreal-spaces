@@ -76,18 +76,10 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
 
     private struct MeshKey: Equatable { var placement: ScreenPlacement; var aspect: Double }
     private var meshCache: [UUID: (key: MeshKey, buffer: MTLBuffer, count: Int)] = [:]
-    /// The reference grid's shape follows the screens' surface (render thread reads it).
-    private var _gridSurface: ScreenSurface = .lampshade
-    var gridSurface: ScreenSurface { get { configLock.withLock { _gridSurface } } set { configLock.withLock { _gridSurface = newValue } } }
-    private var gridCache: (surface: ScreenSurface, buffer: MTLBuffer, count: Int)?
-    private var gridBuffer: (MTLBuffer, Int)? {
-        let shape = gridSurface
-        if let c = gridCache, c.surface == shape { return (c.buffer, c.count) }
-        let g = shape == .lampshade ? OverlayGeometry.referenceLampshade() : OverlayGeometry.referenceSphere()
-        guard let b = g.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }) else { return nil }
-        gridCache = (shape, b, g.count)
-        return (b, g.count)
-    }
+    private lazy var gridBuffer: (MTLBuffer, Int)? = {
+        let g = OverlayGeometry.referenceSphere()
+        return g.withUnsafeBytes { raw in device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared).map { ($0, g.count) } }
+    }()
 
     /// Measured delay between the frame's target time and when it was actually presented (s), averaged.
     private let presentLock = NSLock()
