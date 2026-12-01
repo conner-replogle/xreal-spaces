@@ -68,8 +68,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var hostModeTries = 0
     private var recovering = false
     /// Record tangent scale (render thread reads it every frame) and the tangents we render with.
-    private let recordScale = RecordScale()
-    private var hostTangents = (HostRender.defaultTanX, HostRender.defaultTanX * 1200 / 1920)
+    /// The half-angle tangents we draw each frame for and write in its record (render thread reads them).
+    private let frameTangents = Locked((HostRender.defaultTanX, HostRender.defaultTanX * 1200 / 1920))
+    /// From the factory calibration (the displays' real angle), and the picture as the glasses place it.
+    private var calibratedTangents = (HostRender.defaultTanX, HostRender.defaultTanX * 1200 / 1920)
+    private var quadTangents: (Double, Double)?
+    /// ⌃⌥F: draw for the picture size the glasses actually use (their status line's quad).
+    private var fitToQuad = false
     private static let hostRenderFlag = "hostRenderEngaged"
     private var imuState = "off"
     private var imuStarted = false
@@ -155,6 +160,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             },
             HotKey(keyCode: UInt32(kVK_ANSI_M), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
                 MainActor.assumeIsolated { self?.markNow() }
+            },
+            HotKey(keyCode: UInt32(kVK_ANSI_F), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated { self?.toggleFitToQuad() }
             },
         ].compactMap { $0 }
         // ⌃⌥X = emergency stop: take the 3D view off the glasses immediately.
@@ -795,15 +803,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     /// divided by what they add; checked again on every status line and kept for next time.
     private func hostRenderQuad(width: Double, height: Double, distance: Double, fov: Double) {
         guard distance > 0.1 else { return }
-        let (sx, sy) = recordScale.get()
-        let (tx, ty) = hostTangents
-        // What the glasses multiply our record's tangents by, per axis.
-        let fx = width / (2 * distance * tx * sx), fy = height / (2 * distance * ty * sy)
-        let off = max(abs(fx - 1), abs(fy - 1))
+        let (tx, ty) = frameTangents.withLock { $0 }
+        let q = (width / 2 / distance, height / 2 / distance)
+        let changed = quadTangents.map { abs($0.0 - q.0) > 0.001 || abs($0.1 - q.1) > 0.001 } ?? true
+        quadTangents = q
+        if fitToQuad, changed { applyFrameTangents() }
         Log.info("hostrender", String(format: "glasses place the picture %.1f° x %.1f° (we draw %.1f° x %.1f°; their size factor %.2f)",
                                       2 * atan(width / 2 / distance) * 180 / .pi, 2 * atan(height / 2 / distance) * 180 / .pi,
                                       2 * atan(tx) * 180 / .pi, 2 * atan(ty) * 180 / .pi, fov))
-        _ = off   // observed only: the status line's quad does not follow the record (2026-12-01), so no correction
+
     }
 
     /// Scene mode 0 and the glasses' log off; the pose stream closed.
@@ -864,16 +872,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 let tx = settings.hostRenderTanX ?? HostRender.defaultTanX
                 let size = (GlassesLink.screen(for: glassesTarget() ?? 0)?.frame.size).map { ($0.width, $0.height) } ?? (1920, 1200)
                 let ty = tx * Double(size.1) / Double(size.0)
-                v.hostTangents = (tx, ty)
+                calibratedTangents = (tx, ty)
+                let t = fitToQuad ? (quadTangents ?? (tx, ty)) : (tx, ty)
+                frameTangents.withLock { $0 = t }
+                v.hostTangents = t
                 let counter = FrameCounter()
-                let scale = recordScale
-                v.hostRecord = { [hostLink] q, width in
+                v.hostRecord = { [hostLink, frameTangents] q, width in
                     let named = hostLink.isFed
-                    let (sx, sy) = scale.get()
-                    return HostRender.recordRow(named ? HostRender.xyzw(q) : SIMD4(0, 0, 0, 1), tanX: Float(tx * sx), tanY: Float(ty * sy),
+                    let (fx, fy) = frameTangents.withLock { $0 }
+                    return HostRender.recordRow(named ? HostRender.xyzw(q) : SIMD4(0, 0, 0, 1), tanX: Float(fx), tanY: Float(fy),
                                                 poseNs: 0, frame: counter.next(), named: named, width: width)
                 }
-                hostTangents = (tx, ty)
                 v.onRecordCheck = { ok, w, h in
                     Log.info("hostrender", ok ? "frame record check: decodes exactly (\(w)x\(h) drawable)"
                                               : "frame record check FAILED on a \(w)x\(h) drawable: the glasses can't read it")
@@ -1025,6 +1034,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     @objc private func toggleSeeThrough() {
         settings.seeThrough.toggle(); settings.save()
         space.seeThroughEnabled = settings.seeThrough
+    }
+
+    @objc private func toggleFitToQuad() {
+        fitToQuad.toggle()
+        applyFrameTangents()
+    }
+
+    /// Draw (and stamp) for the calibrated angle, or for the size the glasses actually place the picture at.
+    private func applyFrameTangents() {
+        let t = fitToQuad ? (quadTangents ?? calibratedTangents) : calibratedTangents
+        frameTangents.withLock { $0 = t }
+        (glassesWindow?.contentView as? SpaceView)?.hostTangents = t
+        note(String(format: "fit %@: %.1f° x %.1f°%@", fitToQuad ? "ON" : "OFF", 2 * atan(t.0) * 180 / .pi, 2 * atan(t.1) * 180 / .pi,
+                    fitToQuad && quadTangents == nil ? " (glasses' size not known yet)" : ""))
     }
 
     @objc private func toggleFramePrediction() {
@@ -1408,10 +1431,3 @@ final class FrameCounter: @unchecked Sendable {
     func next() -> UInt64 { lock.withLock { n += 1; return n } }
 }
 
-/// Scale of the record's tangents (main thread writes, render thread reads).
-final class RecordScale: @unchecked Sendable {
-    private let lock = NSLock()
-    private var x = 1.0, y = 1.0
-    func get() -> (Double, Double) { lock.withLock { (x, y) } }
-    func set(_ x: Double, _ y: Double) { lock.withLock { self.x = x; self.y = y } }
-}

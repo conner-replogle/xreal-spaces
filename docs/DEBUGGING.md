@@ -23,6 +23,7 @@ A fixed procedure so a problem can be described exactly and matched to data.
 | T5 | Turn fast, then stop | Overshoot or settle? |
 | T6 | Repeat T2 with **⌃⌥P** (frame prediction off), then ⌃⌥P again | Better / worse / same |
 | T7 | Repeat T2 with **⌃⌥T** (raw gyro, filter frozen), then ⌃⌥T again | Better / worse / same |
+| T8 | Repeat T2 with **⌃⌥F** (fit to the glasses' picture size), then ⌃⌥F again | Better / worse / same; size change? |
 
 ## How to describe it
 
@@ -49,4 +50,5 @@ examined exactly.
 | ⌃⌥M | Mark "I see it now" (log + recording) |
 | ⌃⌥P | Frame prediction on/off (default on) |
 | ⌃⌥T | Raw gyro on/off: filter corrections frozen (default off) |
+| ⌃⌥F | Draw for the picture size the glasses actually use (their status line) instead of the calibrated 42.3° |
 | ⌃⌥X | Emergency stop |
