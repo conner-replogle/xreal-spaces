@@ -60,6 +60,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var hostHeld: Bool?
     private var hostCalibrationAskedAt = 0.0
     private var hostModeTries = 0
+    private var recovering = false
     /// Record tangent scale (render thread reads it every frame) and the tangents we render with.
     private let recordScale = RecordScale()
     private var hostTangents = (HostRender.defaultTanX, HostRender.defaultTanX * 1200 / 1920)
@@ -112,6 +113,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             MainActor.assumeIsolated { self?.levelNow() }
         }
         tracker.setLevel(pitch: settings.levelPitch, roll: settings.levelRoll)
+        if let r = settings.displayRotation, r.count == 4 { applyFactoryMount(SIMD4(r[0], r[1], r[2], r[3]), firstTime: false) }
         applyFilterChoice()
         // Start from the last saved gyro calibration so tracking does not drift even if the glasses are
         // put on immediately; keep it up to date whenever they rest still.
@@ -565,17 +567,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             return false
         }
         // 2. The displays' real field of view, from the factory calibration (once).
-        if settings.hostRenderTanX == nil {
+        if settings.hostRenderTanX == nil || settings.displayRotation == nil {
             if !calibrationAsked {
                 calibrationAsked = true
                 hostCalibrationAskedAt = now
                 control.connect { [weak self, control] ok in
                     guard ok else { return }
                     control.get(.config) { r in
-                        var t: Double?
-                        if case .string(let json) = r { t = HostRender.tanX(fromCalibration: Data(json.utf8)) }
+                        var t: Double?, rot: SIMD4<Double>?
+                        if case .string(let json) = r {
+                            t = HostRender.tanX(fromCalibration: Data(json.utf8))
+                            rot = HostRender.displayRotation(fromCalibration: Data(json.utf8))
+                            try? json.write(to: FileManager.default.homeDirectoryForCurrentUser
+                                .appendingPathComponent("Library/Logs/XrealSpaces-factory-calibration.json"), atomically: true, encoding: .utf8)
+                        }
                         DispatchQueue.main.async {
                             guard let self else { return }
+                            if let rot { self.applyFactoryMount(rot, firstTime: true) }
                             if let t {
                                 self.settings.hostRenderTanX = t
                                 self.settings.save()
@@ -631,6 +639,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         return true
     }
 
+    /// Draw with the displays' own axes (factory calibration), not the motion sensor's.
+    private func applyFactoryMount(_ rot: SIMD4<Double>, firstTime: Bool) {
+        let q = HeadTracker.renderMount(fromDisplayToIMU: rot)
+        tracker.setFactoryMount(q)
+        let f = q.act(SIMD3<Double>(0, 0, -1))
+        Log.info("tracking", String(format: "displays' axes from the factory calibration: %.2f° from the sensor (forward pitched %+.2f°, yawed %+.2f°)",
+                                    2 * acos(min(1, abs(q.real))) * 180 / .pi, asin(max(-1, min(1, f.y))) * 180 / .pi, atan2(f.x, -f.z) * 180 / .pi))
+        if firstTime {
+            settings.displayRotation = [rot.x, rot.y, rot.z, rot.w]
+            // The manual level was compensating for this offset; start again from level.
+            if settings.levelPitch != 0 || settings.levelRoll != 0 {
+                Log.info("tracking", String(format: "manual level %+.1f°/%+.1f° reset: the factory axes replace it", settings.levelPitch, settings.levelRoll))
+                setLevel(pitch: 0, roll: 0)
+            }
+            settings.save()
+            tracker.recenter()
+        }
+    }
+
     /// Host render goes on once the frames carry their records.
     private func scheduleHostRender() {
         hostEngageWork?.cancel()
@@ -641,6 +668,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     private func engageHostRender() {
         guard glassesWindow != nil, !hostLink.isRunning else { return }
+        if recovering { scheduleHostRender(); return }      // the last session's clean-up first
         UserDefaults.standard.set(true, forKey: Self.hostRenderFlag)      // undone next launch if we die
         hostHeld = nil
         let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
@@ -656,8 +684,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         netLog = logging ? log : nil
         if !logging { Log.info("hostrender", "can't listen for the glasses' log (port 51989); status won't be checked") }
         hostLink.start()
+        let normalizeSize = args.contains("--glasses-size-1")      // experiment; it did not change the sway
         DispatchQueue.global(qos: .userInitiated).async { [hostLink, weak self] in
             if logging { hostLink.setNetLog(true) }
+            // The glasses apply their own screen-size setting on top of the picture; at anything but 1.00 the
+            // late warp's perspective no longer matches what we drew (edges sway as you turn). Set 1.00 for the
+            // session and put theirs back at the end (or on the next launch, after a crash).
+            if normalizeSize, let size = hostLink.screenSize() {
+                Log.info("hostrender", String(format: "glasses' own screen size: %.3f", size))
+                if abs(size - 1) > 0.001 {
+                    UserDefaults.standard.set(Double(size), forKey: AppController.savedSizeKey)
+                    let ok = hostLink.setScreenSize(1)
+                    Log.info("hostrender", "glasses' screen size set to 1.00 for host render: \(ok ? "ok" : "refused")")
+                    Thread.sleep(forTimeInterval: 0.3)
+                }
+            }
             hostLink.enter { status in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
@@ -714,11 +755,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         Log.info("hostrender", String(format: "glasses place the picture %.1f° x %.1f° (we draw %.1f° x %.1f°; their size factor %.2f)",
                                       2 * atan(width / 2 / distance) * 180 / .pi, 2 * atan(height / 2 / distance) * 180 / .pi,
                                       2 * atan(tx) * 180 / .pi, 2 * atan(ty) * 180 / .pi, fov))
-        guard off > 0.004, fx > 0.3, fx < 3, fy > 0.3, fy < 3 else { return }
-        recordScale.set(sx / fx, sy / fy)
-        settings.hostRecordScale = [sx / fx, sy / fy]
-        settings.save()
-        Log.info("hostrender", String(format: "record tangents scaled by %.4f x %.4f so the glasses place every pixel at its true angle", sx / fx, sy / fy))
+        _ = off   // observed only: the status line's quad does not follow the record (2026-12-01), so no correction
     }
 
     /// Scene mode 0 and the glasses' log off; the pose stream closed.
@@ -730,6 +767,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         guard hostLink.isRunning else { return }
         if netLog != nil { hostLink.setNetLog(false) }
         hostLink.leave()
+        Self.restoreGlassesSize(hostLink)
         hostLink.stop()
         netLog?.stop()
         netLog = nil
@@ -737,15 +775,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         Log.info("hostrender", "host render off: scene mode 0")
     }
 
+    nonisolated static let savedSizeKey = "glassesSizeBeforeHostRender"
+
+    /// Puts the glasses' own screen size back to what it was before host render.
+    nonisolated static func restoreGlassesSize(_ link: HostRenderLink) {
+        let v = UserDefaults.standard.double(forKey: savedSizeKey)
+        guard v > 0 else { return }
+        let ok = link.setScreenSize(Float(v))
+        Log.info("hostrender", String(format: "glasses' screen size back to %.3f: %@", v, ok ? "ok" : "refused"))
+        if ok { UserDefaults.standard.removeObject(forKey: savedSizeKey) }
+    }
+
     /// A run that died in host render left the glasses' pilot in scene mode 1 (menu off, recenter refused).
     private func recoverHostRenderIfNeeded() {
-        guard UserDefaults.standard.bool(forKey: Self.hostRenderFlag), !hostLink.isRunning else { return }
+        guard UserDefaults.standard.bool(forKey: Self.hostRenderFlag) || UserDefaults.standard.double(forKey: Self.savedSizeKey) > 0,
+              !hostLink.isRunning else { return }
         UserDefaults.standard.set(false, forKey: Self.hostRenderFlag)
-        DispatchQueue.global().async {
+        recovering = true
+        DispatchQueue.global().async { [weak self] in
+            defer { DispatchQueue.main.async { self?.recovering = false } }
             let l = HostRenderLink()
             l.start()
             l.setNetLog(false)
             l.leave(timeout: 3)
+            AppController.restoreGlassesSize(l)
             l.stop()
             Log.info("hostrender", "undid a host render session that didn't finish (scene mode 0)")
         }
@@ -757,6 +810,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             v.source = self
             v.diagonalFOV = settings.diagonalFOV
             v.sceneProvider = { [space] _ in space.scene() }
+            v.neck = settings.neckModel ? NeckModel() : nil
             do {
                 // The frame spans the displays' real angle (1920x1200: tanY = tanX * 1200 / 1920); the record
                 // carries the pose each frame was drawn from, naming our pose stream only while it is fed.
@@ -766,7 +820,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 v.hostTangents = (tx, ty)
                 let counter = FrameCounter()
                 let scale = recordScale
-                if let sv = settings.hostRecordScale, sv.count == 2 { scale.set(sv[0], sv[1]) }
                 v.hostRecord = { [hostLink] q, width in
                     let named = hostLink.isFed
                     let (sx, sy) = scale.get()
@@ -924,6 +977,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     @objc private func toggleSeeThrough() {
         settings.seeThrough.toggle(); settings.save()
         space.seeThroughEnabled = settings.seeThrough
+    }
+
+    @objc private func toggleNeckModel() {
+        settings.neckModel.toggle(); settings.save()
+        (glassesWindow?.contentView as? SpaceView)?.neck = settings.neckModel ? NeckModel() : nil
+        Log.info("render", "neck model \(settings.neckModel ? "on" : "off")")
     }
 
     @objc private func toggleLookToFocus() {
@@ -1103,6 +1162,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let ltf = item("Look to Focus", #selector(toggleLookToFocus))
         ltf.state = settings.lookToFocus ? .on : .off
         menu.addItem(ltf)
+        let neckItem = item("Neck Model (parallax as you turn)", #selector(toggleNeckModel))
+        neckItem.state = settings.neckModel ? .on : .off
+        menu.addItem(neckItem)
         let seeThroughItem = item("See-Through When Looking Down", #selector(toggleSeeThrough))
         seeThroughItem.state = settings.seeThrough ? .on : .off
         menu.addItem(seeThroughItem)

@@ -94,6 +94,28 @@ final class HostRenderLink: @unchecked Sendable {
         _ = sem.wait(timeout: .now() + timeout)
     }
 
+    /// The glasses' own screen-size factor, or nil.
+    func screenSize() -> Float? {
+        let sem = DispatchSemaphore(value: 0)
+        var out: Float?
+        transactRaw(HostRender.getScreenSize, ControlCodec.getBody()) { body in out = body.flatMap(HostRender.floatField2); sem.signal() }
+        _ = sem.wait(timeout: .now() + 3)
+        return out
+    }
+
+    /// Sets the glasses' own screen-size factor; true if they accepted it.
+    @discardableResult
+    func setScreenSize(_ v: Float) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        transact(HostRender.setScreenSize, HostRender.floatSetBody(v)) { r in
+            if case .status(let st)? = r { ok = st == 0 }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 3)
+        return ok
+    }
+
     /// The glasses' own log on (they connect back to 169.254.2.10:51989) or off.
     func setNetLog(_ on: Bool, completion: @escaping (ControlCodec.Response?) -> Void = { _ in }) {
         transact(HostRender.netLogCommand, on ? ControlCodec.setBody(1) : ControlCodec.actionBody(), completion: completion)
@@ -155,6 +177,9 @@ final class HostRenderLink: @unchecked Sendable {
                 if frame.command == 0xFFDE {
                     Log.info("hostrender", "the glasses don't support a command: \(frame.body)")
                 }
+                if self.rawWanted.withLock({ $0.contains(frame.command) }) {
+                    self.lastRaw.withLock { $0[frame.command] = frame.body }
+                }
                 if let reply = self.lock.withLock({ self.pending.removeValue(forKey: frame.transactionID) }) {
                     reply(ControlCodec.parseResponse(frame.body))
                 }
@@ -179,6 +204,16 @@ final class HostRenderLink: @unchecked Sendable {
         let n = bytes.withUnsafeBytes { Darwin.send(controlFD, $0.baseAddress, $0.count, 0) }
         if n != bytes.count { shutdown(controlFD, SHUT_RDWR) }
     }
+
+    private func transactRaw(_ command: UInt16, _ body: [UInt8], completion: @escaping ([UInt8]?) -> Void) {
+        rawWanted.withLock { $0.insert(command) }
+        transact(command, body) { [weak self] _ in
+            let b = self?.lastRaw.withLock { $0[command] }
+            completion(b)
+        }
+    }
+    private let rawWanted = Locked<Set<UInt16>>([])
+    private let lastRaw = Locked<[UInt16: [UInt8]]>([:])
 
     private func transact(_ command: UInt16, _ body: [UInt8], completion: @escaping (ControlCodec.Response?) -> Void) {
         // Wait (briefly) for the control connection after start().
@@ -302,4 +337,12 @@ final class GlassesNetLog: @unchecked Sendable {
             }
         }
     }
+}
+
+/// A value behind a lock.
+final class Locked<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ v: T) { value = v }
+    func withLock<R>(_ body: (inout T) -> R) -> R { lock.lock(); defer { lock.unlock() }; return body(&value) }
 }

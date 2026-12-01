@@ -36,6 +36,9 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     var source: TextureSource? { get { configLock.withLock { _source } } set { configLock.withLock { _source = newValue } } }
     var diagonalFOV: Double { get { configLock.withLock { _diagonalFOV } } set { configLock.withLock { _diagonalFOV = newValue } } }
     /// Head orientation for a target present time (CACurrentMediaTime clock).
+    private var _neck: NeckModel?
+    /// Moves the camera with the head's turn about the neck (nil = rotation only).
+    var neck: NeckModel? { get { configLock.withLock { _neck } } set { configLock.withLock { _neck = newValue } } }
     var poseProvider: ((Double) -> simd_quatd)? { get { configLock.withLock { _poseProvider } } set { configLock.withLock { _poseProvider = newValue } } }
     /// What to draw for a target present time. Must be cheap and thread-safe.
     var sceneProvider: ((Double) -> SceneState)? { get { configLock.withLock { _sceneProvider } } set { configLock.withLock { _sceneProvider = newValue } } }
@@ -251,7 +254,8 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         if let cam = scene.cameraView {
             viewProj = Projection.perspective(fovY: scene.cameraFOV * .pi / 180, aspect: aspect) * cam
         } else {
-            viewProj = projection(aspect: aspect) * Projection.view(orientation: head)
+            let eye = configLock.withLock { _neck }?.eyePosition(head) ?? .zero
+            viewProj = projection(aspect: aspect) * Projection.view(orientation: head, position: eye)
         }
         let anchored = viewProj * simd_float4x4(simd_quatf(vector: SIMD4<Float>(scene.anchorRotation.vector)))
 

@@ -195,6 +195,38 @@ public enum HostRender {
         return out
     }
 
+    // MARK: The glasses' own screen size (a float factor; their status line's "fov")
+
+    public static let getScreenSize: UInt16 = 0x289D
+    public static let setScreenSize: UInt16 = 0x289E
+
+    /// SET body for a float: `1A 05 0D <f32 LE>`.
+    public static func floatSetBody(_ v: Float) -> [UInt8] {
+        [0x1A, 0x05, 0x0D] + withUnsafeBytes(of: v.bitPattern.littleEndian, Array.init)
+    }
+
+    /// Field 2 of a reply `22 <len> {…}` as a float (wire type 5), if present.
+    public static func floatField2(_ body: [UInt8]) -> Float? {
+        guard body.count >= 2, body[0] == 0x22 else { return nil }
+        var i = 2
+        let end = min(body.count, 2 + Int(body[1]))
+        while i < end {
+            let tag = body[i]; i += 1
+            switch tag & 7 {
+            case 0: while i < end, body[i] & 0x80 != 0 { i += 1 }; i += 1
+            case 5:
+                guard i + 4 <= end else { return nil }
+                let bits = UInt32(body[i]) | UInt32(body[i + 1]) << 8 | UInt32(body[i + 2]) << 16 | UInt32(body[i + 3]) << 24
+                if tag >> 3 == 2 { return Float(bitPattern: bits) }
+                i += 4
+            case 2: guard i < end else { return nil }; i += 1 + Int(body[i])
+            case 1: i += 8
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     // MARK: The glasses' own display field of view
 
     /// Half-angle tangent from the factory calibration JSON (0x271F): `resolution[0] / 2 / fx`, with fx the
@@ -207,6 +239,21 @@ public enum HostRender {
               let fl = kl.first, let fr = kr.first, fl > 0, fr > 0 else { return nil }
         let t = w / 2 / ((fl + fr) / 2)
         return t > 0.2 && t < 0.7 ? t : nil
+    }
+
+    /// The displays' rotation in the IMU's frame (x y z w, display → IMU; both eyes averaged) from the
+    /// factory calibration's `target_q_left_display` / `target_q_right_display` (target_type "IMU").
+    public static func displayRotation(fromCalibration json: Data) -> SIMD4<Double>? {
+        guard let root = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+              let d = root["display"] as? [String: Any], (d["target_type"] as? String) == "IMU",
+              let l = d["target_q_left_display"] as? [Double], let r0 = d["target_q_right_display"] as? [Double],
+              l.count == 4, r0.count == 4 else { return nil }
+        let a = SIMD4(l[0], l[1], l[2], l[3])
+        var b = SIMD4(r0[0], r0[1], r0[2], r0[3])
+        if simd_dot(a, b) < 0 { b = -b }
+        let q = a + b
+        let n = simd_length(q)
+        return n > 0.5 ? q / n : nil
     }
 
     /// Whether a firmware version string is one host render is known on (2.1.0 or later).

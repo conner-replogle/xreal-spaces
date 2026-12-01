@@ -19,6 +19,10 @@ struct Settings: Codable, Equatable {
     var refreshRate = 60.0
     /// Host render: the half-angle tangent of the glasses' displays, from their factory calibration.
     var hostRenderTanX: Double? = nil
+    /// The displays' rotation in the IMU's frame (x y z w, display → IMU) from the factory calibration.
+    var displayRotation: [Double]? = nil
+    /// Neck model: the eyes move as the head turns about the neck (parallax for screens around you).
+    var neckModel = false
     /// Host render: the glasses scale the picture by their own screen-size setting (their status line's
     /// fov factor), so the record's tangents are scaled by this (x, y) to land every pixel at its true angle.
     var hostRecordScale: [Double]? = nil

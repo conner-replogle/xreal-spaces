@@ -117,7 +117,11 @@ public final class HeadTracker: @unchecked Sendable {
     private var tuning = TrackerTuning()
     /// Display-vs-sensor mounting correction (pitch/roll), applied in the head frame: the displays may sit
     /// at a slight angle to the IMU, or the glasses may sit tilted on the face.
+    /// The camera relative to the motion sensor: the displays' factory rotation, then the user's level
+    /// correction. Everything is drawn from (and streamed as) sensor orientation × displayMount.
     private var displayMount = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+    private var factoryMount = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
+    private var levelMount = simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)
     private var current = HeadPose.identity
     private var stats = Stats()
     private var rateWindowStart: Double = 0
@@ -270,7 +274,25 @@ public final class HeadTracker: @unchecked Sendable {
 
     /// Sets the level correction (degrees): pitch positive = view tilts up, roll positive = view rolls left.
     public func setLevel(pitch: Double, roll: Double) {
-        lock.withLock { displayMount = Self.levelRotation(pitch: pitch, roll: roll) }
+        lock.withLock {
+            levelMount = Self.levelRotation(pitch: pitch, roll: roll)
+            displayMount = simd_normalize(factoryMount * levelMount)
+        }
+    }
+
+    /// The displays' rotation relative to the motion sensor (render axes), from the factory calibration. A
+    /// camera turned from the displays by R turns the world by H R H⁻¹ as the head turns H: screens sway.
+    public func setFactoryMount(_ q: simd_quatd) {
+        lock.withLock {
+            factoryMount = simd_normalize(q)
+            displayMount = simd_normalize(factoryMount * levelMount)
+        }
+    }
+
+    /// The factory rotation (x y z w, display → IMU, both in camera axes: x right, y down, z forward) in render
+    /// axes (x right, y up, z back): conjugated by the half turn about x, i.e. y and z negated.
+    public static func renderMount(fromDisplayToIMU d: SIMD4<Double>) -> simd_quatd {
+        simd_normalize(simd_quatd(ix: d.x, iy: -d.y, iz: -d.z, r: d.w))
     }
 
     public static func levelRotation(pitch: Double, roll: Double) -> simd_quatd {
@@ -283,7 +305,7 @@ public final class HeadTracker: @unchecked Sendable {
         lock.withLock {
             guard filter.isInitialized || eskf.isInitialized else { return nil }
             // Current orientation without any correction (world, or relative to the car).
-            let raw = simd_normalize(current.orientation * displayMount.inverse)
+            let raw = simd_normalize(current.orientation * levelMount.inverse)
             let yawOnly = Self.yawOnly(raw)
             let tilt = simd_normalize(yawOnly.inverse * raw)        // pitch/roll part
             let fix = tilt.inverse                                   // raw × fix = level

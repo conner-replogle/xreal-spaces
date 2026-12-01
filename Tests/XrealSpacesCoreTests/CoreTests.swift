@@ -766,6 +766,31 @@ import simd
         #expect(hb.count == 6 + 33 && hb[0] == 0x27 && hb[1] == 0x10 && hb[5] == 33 && hb[6] == 1 && hb[7] == 0x08 && hb[14] == 0x01)
     }
 
+    @Test func displayRotationFromCalibration() throws {
+        // Displays pitched down 13° about the camera x axis (camera axes: x right, y down, z forward).
+        let h = 13.0 * .pi / 180 / 2
+        let json = #"{"display":{"target_type":"IMU","target_q_left_display":[\#(sin(h)),0,0,\#(cos(h))],"target_q_right_display":[\#(-sin(h)),0,0,\#(-cos(h))]}}"#
+        let d = try #require(HostRender.displayRotation(fromCalibration: Data(json.utf8)))
+        #expect(abs(d.x - sin(h)) < 1e-9 && abs(d.w - cos(h)) < 1e-9)          // the sign flip of one eye is undone
+        // In render axes (y up, z back) a rotation about x keeps its axis: the camera forward tilts by 13°.
+        let q = HeadTracker.renderMount(fromDisplayToIMU: d)
+        let f = q.act(SIMD3<Double>(0, 0, -1))
+        #expect(abs(abs(asin(f.y)) * 180 / .pi - 13) < 1e-6)
+        // A camera-axes rotation about y (yaw, y down) becomes a render rotation about y up with the opposite sign.
+        let yaw = HeadTracker.renderMount(fromDisplayToIMU: SIMD4(0, sin(0.1), 0, cos(0.1)))
+        let cameraFwd = simd_quatd(ix: 0, iy: sin(0.1), iz: 0, r: cos(0.1)).act(SIMD3<Double>(0, 0, 1))      // camera axes
+        let renderFwd = yaw.act(SIMD3<Double>(0, 0, -1))
+        #expect(abs(cameraFwd.x - renderFwd.x) < 1e-9)                            // same physical direction (x right in both)
+    }
+
+    @Test func screenSizeFloats() {
+        #expect(HostRender.floatSetBody(1) == [0x1A, 0x05, 0x0D, 0x00, 0x00, 0x80, 0x3F])
+        // Reply 22 07 08 00 15 <1.3f>: status 0, field 2 = 1.3.
+        let reply: [UInt8] = [0x22, 0x07, 0x08, 0x00, 0x15] + withUnsafeBytes(of: Float(1.3).bitPattern.littleEndian, Array.init)
+        #expect(HostRender.floatField2(reply) == 1.3)
+        #expect(HostRender.floatField2([0x22, 0x02, 0x08, 0x00]) == nil)
+    }
+
     @Test func calibrationAndFirmware() {
         let json = #"{"display":{"resolution":[1920,1080],"k_left_display":[2490.0,0,960],"k_right_display":[2490.4,0,960]}}"#
         let t = HostRender.tanX(fromCalibration: Data(json.utf8))
@@ -775,5 +800,19 @@ import simd
         #expect(HostRender.firmwareSupportsHostRender("2.3.1"))
         #expect(!HostRender.firmwareSupportsHostRender("1.8.1.20260318103929"))
         #expect(!HostRender.firmwareSupportsHostRender("2.0.9"))
+    }
+}
+
+@Suite struct NeckModelTests {
+    @Test func eyesSwingAroundTheNeck() {
+        let n = NeckModel()
+        #expect(simd_length(n.eyePosition(simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))) < 1e-12)
+        // Turning 90° left: eyes 8 cm in front of the pivot end up 8 cm to its left and back level with it.
+        let p = n.eyePosition(simd_quatd(angle: .pi / 2, axis: SIMD3(0, 1, 0)))
+        #expect(abs(p.x + 0.08) < 1e-9 && abs(p.z - 0.08) < 1e-9 && abs(p.y) < 1e-9)
+        // The camera sits at the eyes: a world point straight ahead at 1.5 m maps through the view matrix.
+        let v = Projection.view(orientation: simd_quatd(ix: 0, iy: 0, iz: 0, r: 1), position: SIMD3(0.1, 0, 0))
+        let q = v * SIMD4<Float>(0, 0, -1.5, 1)
+        #expect(abs(q.x + 0.1) < 1e-6 && abs(q.z + 1.5) < 1e-6)
     }
 }
