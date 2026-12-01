@@ -216,7 +216,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             guard let self else { return }
             self.settings.space = layout
             self.settings.save()
-            if self.glassesWindow != nil, !structural { self.arrangeDisplays(glassesID: self.glassesTarget()) }
+            // Moving items changes nothing on the Mac: the pointer crosses between items by the space (SpacePointer).
             // A new item's display is made once it has been put down: making a display reconfigures every
             // screen, which mid-carry made the first seconds stutter.
             if structural, self.holdDisplays { self.displaysPending = true; return }
@@ -339,11 +339,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var arrangeWork: DispatchWorkItem?
 
     private func arrangeNow(glassesID: CGDirectDisplayID?) {
-        let items = space.layout.screens.compactMap { s -> (id: CGDirectDisplayID, yaw: Double, pitch: Double, heightDegrees: Double)? in
-            guard let id = displayID(for: s.source) else { return nil }
-            return (id, s.yaw, s.pitch, s.heightDegrees(aspect: space.aspect(s)))
-        }
-        DisplayArranger.arrangeSpatially(items: items, glassesID: glassesID)
+        // A fixed row that doesn't depend on where items are in the space, so it never changes as they move.
+        DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: glassesID)
     }
 
     /// Virtual screens exist only while something shows them, so windows are never stranded.
