@@ -20,6 +20,12 @@ final class SpaceController {
     private var drag: ScreenDrag?
     /// Where the dragged item last was without overlapping anything (it never ends up on top of another).
     private var lastLegal: ScreenPlacement?
+    /// Where the moved item will land when let go (an empty slot, lined up, never overlapping); shown as a ghost
+    /// while the item itself follows the dot exactly.
+    private var landing: ScreenPlacement?
+    /// After letting go the item eases into its landing spot.
+    private var settling: (from: ScreenPlacement, to: ScreenPlacement, start: Double)?
+    static let settleTime = 0.18
     /// A just-added item rides on the dot until a click puts it down.
     private(set) var carrying = false
     private(set) var cursor: (yaw: Double, pitch: Double)?
@@ -78,7 +84,9 @@ final class SpaceController {
     }
 
     /// The radius of the sphere the screens are on, metres.
-    var sphereRadius: Double { layout.screens.first?.distance ?? 1.5 }
+    /// Everything sits at one distance; while an item is lifted (dragged, settling) that distance is held.
+    var sphereRadius: Double { heldRadius ?? layout.screens.first(where: { $0.id != drag?.screen }).map(\.distance) ?? layout.screens.first?.distance ?? 1.5 }
+    private var heldRadius: Double?
 
     func setLayout(_ preset: SpaceLayoutPreset) {
         let preset = Self.onSphere(preset)
@@ -89,6 +97,9 @@ final class SpaceController {
         drag = nil
         carrying = false
         lastLegal = nil
+        landing = nil
+        settling = nil
+        heldRadius = nil
         hover = .none
         publish()
         onLayoutChanged?(layout, structural)
@@ -166,9 +177,12 @@ final class SpaceController {
         s.yaw = c.yaw; s.pitch = c.pitch; s.slot = nil
         s = LayoutSnap.nearestFree(s, among: layout.screens, aspect: aspect) ?? s
         updateScreen(s)
+        heldRadius = sphereRadius
         guard let d = ScreenDrag(hit: .moveHandle(screen: id), screens: layout.screens, cursorYaw: s.yaw, cursorPitch: s.pitch) else { return }
         drag = d
         lastLegal = s
+        landing = nil
+        settling = nil
         carrying = true
         uiHover = nil
         ui?.setHover(nil)
@@ -199,10 +213,19 @@ final class SpaceController {
         cursor = a
         if let d = drag {
             if let s = layout.screens.first(where: { $0.id == d.screen }) {
-                var moved = d.apply(cursorYaw: a.yaw, cursorPitch: a.pitch, aspect: aspect(s), wholeDegrees: gridPlacement)
+                var moved = d.apply(cursorYaw: a.yaw, cursorPitch: a.pitch, aspect: aspect(s))
                 moved.slot = nil
                 dropSlot = nil
                 let others = layout.screens.filter { $0.id != s.id }
+                if d.kind == .move {
+                    // Follows the dot exactly; the landing spot is worked out alongside and shown as a ghost.
+                    var spot = moved
+                    spot.distance = sphereRadius
+                    landing = landingSpot(for: spot, cursor: a, others: others)
+                    moved.distance = sphereRadius * 0.96             // lifted: floats just in front of the others
+                    updateScreen(moved)
+                    return hover
+                }
                 if d.kind == .move, arranging, let i = template.slot(at: a.yaw, pitch: a.pitch),
                    template.openSlots(among: layout.screens, aspect: aspect, ignoring: s.id).contains(i) {
                     dropSlot = i                                   // over an empty slot: it drops in there
@@ -235,6 +258,22 @@ final class SpaceController {
         return hover
     }
 
+    /// Where a moved item would land: the empty slot under the dot, else lined up with its neighbours, slid
+    /// out of any overlap; else where it last could land.
+    private func landingSpot(for moved: ScreenPlacement, cursor a: (yaw: Double, pitch: Double), others: [ScreenPlacement]) -> ScreenPlacement? {
+        var spot = moved
+        if arranging, let i = template.slot(at: a.yaw, pitch: a.pitch),
+           template.openSlots(among: layout.screens, aspect: aspect, ignoring: moved.id).contains(i) {
+            dropSlot = i
+            return template.place(moved, inSlot: i, aspect: aspect(moved))
+        }
+        if gridPlacement { spot = LayoutSnap.snapMove(spot, others: others, aspect: aspect) }
+        if !LayoutSnap.isFree(spot, among: others, aspect: aspect) {
+            spot = LayoutSnap.nearestFree(spot, among: others, aspect: aspect) ?? landing ?? lastLegal ?? spot
+        }
+        return spot
+    }
+
     /// Press: starts a move/resize drag if over a handle. Returns true if the press was used.
     func pointerDown() -> Bool {
         if arranging, let e = uiHover { ui?.press(e); publish(); return true }
@@ -248,6 +287,10 @@ final class SpaceController {
         if arranging, case .content(let id, _) = hover { hit = .moveHandle(screen: id) }
         guard let c = cursor, let d = ScreenDrag(hit: hit, screens: layout.screens, cursorYaw: c.yaw, cursorPitch: c.pitch) else { return false }
         drag = d
+        landing = nil
+        settling = nil
+        heldRadius = nil
+        heldRadius = sphereRadius
         lastLegal = layout.screens.first { $0.id == d.screen }
         // Bring the dragged screen to the front (drawn last, wins hit tests).
         if let i = layout.screens.firstIndex(where: { $0.id == d.screen }) {
@@ -259,9 +302,17 @@ final class SpaceController {
     }
 
     func pointerUp() {
-        guard drag != nil, !carrying else { return }
+        guard let d = drag, !carrying else { return }
         drag = nil
         lastLegal = nil
+        if let to = landing, let from = layout.screens.first(where: { $0.id == d.screen }) {
+            landing = nil
+            dropSlot = nil
+            settling = (from, to, CACurrentMediaTime())       // eases in; saved when it gets there
+            publish()
+            return
+        }
+        heldRadius = nil
         dropSlot = nil
         publish()
         onLayoutChanged?(layout, false)
@@ -282,6 +333,21 @@ final class SpaceController {
 
     func update(head: simd_quatd) {
         let now = CACurrentMediaTime()
+        if let st = settling {
+            let t = min(1, (now - st.start) / Self.settleTime)
+            let e = 1 - pow(1 - t, 3)                          // ease out
+            var p = st.to
+            p.yaw = st.from.yaw + LayoutSnap.wrapDegrees(st.to.yaw - st.from.yaw) * e
+            p.pitch = st.from.pitch + (st.to.pitch - st.from.pitch) * e
+            p.widthDegrees = st.from.widthDegrees + (st.to.widthDegrees - st.from.widthDegrees) * e
+            p.distance = st.from.distance + (st.to.distance - st.from.distance) * e
+            updateScreen(p)
+            if t >= 1 {
+                settling = nil
+                heldRadius = nil
+                onLayoutChanged?(layout, false)
+            }
+        }
         let dt = min(0.1, now - lastUpdate)
         lastUpdate = now
         let forward = head.act(SIMD3(0, 0, -1))
@@ -339,9 +405,16 @@ final class SpaceController {
     /// The arrange layer's visionOS-style chrome: slot ghosts while dragging, and per item a window bar,
     /// close button and corner arcs (brighter when hovered or dragged).
     private func buildChrome(into s: inout SceneState) {
+        if let spot = landing, drag != nil {
+            // Where the item will land.
+            var g = spot
+            g.distance = spot.distance * 1.003
+            s.chrome.append(SceneChrome(placement: g, aspect: aspect(spot), shape: .fill(radius: 0.02), color: SIMD4(0.55, 0.7, 1, 0.14)))
+            s.chrome.append(SceneChrome(placement: g, aspect: aspect(spot), shape: .outline(radius: 0.02), color: SIMD4(0.85, 0.92, 1, 0.9)))
+        }
         if let d = drag, arranging {
             let open = Set(template.openSlots(among: layout.screens, aspect: aspect, ignoring: d.screen))
-            for (i, slot) in template.slots.enumerated() where open.contains(i) {
+            for (i, slot) in template.slots.enumerated() where open.contains(i) && i != dropSlot {
                 let p = ScreenPlacement(source: .mainDisplay, yaw: slot.yaw, pitch: slot.pitch, distance: sphereRadius * 1.002,
                                         widthDegrees: slot.widthDegrees, curvature: 0)
                 let lit = i == dropSlot

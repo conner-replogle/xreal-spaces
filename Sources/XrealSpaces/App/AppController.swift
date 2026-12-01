@@ -315,7 +315,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     /// The Mac's displays arranged like the space: the pointer crosses to the item in the direction it moves.
+    /// Every rearrangement is a display reconfiguration that stalls all screens for a moment: none while an
+    /// item is being moved or carried (once when it's put down), and bursts of requests become one.
     private func arrangeDisplays(glassesID: CGDirectDisplayID?) {
+        arrangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.space.isDragging || self.space.carrying { return }      // pointerUp asks again
+            self.arrangeNow(glassesID: glassesID)
+        }
+        arrangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+    private var arrangeWork: DispatchWorkItem?
+
+    private func arrangeNow(glassesID: CGDirectDisplayID?) {
         let items = space.layout.screens.compactMap { s -> (id: CGDirectDisplayID, yaw: Double, pitch: Double, heightDegrees: Double)? in
             guard let id = displayID(for: s.source) else { return nil }
             return (id, s.yaw, s.pitch, s.heightDegrees(aspect: space.aspect(s)))
@@ -341,16 +355,25 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         return (all.first(where: \.isBuiltin) ?? all.first(where: { $0.id == CGMainDisplayID() }) ?? all.first)?.id
     }
 
+    /// Streams for every shown display. Streams that already show the right thing keep running (restarting
+    /// them all blanked every screen for seconds whenever one item was added).
     private func restartCaptures() {
-        let old = captures
         let sources = (screensWanted ? [mirrorSourceID()].compactMap { $0 } : []) + displays.displayIDs
         let windowOf: [CGDirectDisplayID: WindowBinding] = Dictionary(space.layout.screens.compactMap { s in
             guard let w = s.window, let id = displayID(for: s.source) else { return nil }
             return (id, w)
         }, uniquingKeysWith: { a, _ in a })
-        captures = sources.map { DisplayCapture(displayID: $0, device: device, window: windowOf[$0]) }
+        var reusable = captures
+        captures = sources.map { id in
+            if let i = reusable.firstIndex(where: { $0.displayID == id && $0.window == windowOf[id] && !$0.failed }) {
+                return reusable.remove(at: i)
+            }
+            return DisplayCapture(displayID: id, device: device, window: windowOf[id])
+        }
+        let old = reusable
         publishSourceSnapshot()
-        let new = captures
+        let new = captures.filter { !$0.started }
+        new.forEach { $0.started = true }
         let fps = settings.refreshRate
         Task {
             for c in old { await c.stop() }

@@ -330,6 +330,8 @@ public enum LayoutSnap {
         return SpaceGeometry.angles(of: c.surfacePoint(dx: s.widthDegrees / 2, dy: 0)).yaw
     }
 
+    public static func wrapDegrees(_ a: Double) -> Double { wrap(a) }
+
     static func wrap(_ a: Double) -> Double {
         var x = a.truncatingRemainder(dividingBy: 360)
         if x > 180 { x -= 360 } else if x < -180 { x += 360 }

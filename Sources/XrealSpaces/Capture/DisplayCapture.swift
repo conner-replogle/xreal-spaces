@@ -20,6 +20,9 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var latestSize = CGSize.zero
     private(set) var frameCount = 0
     private(set) var isRunning = false
+    /// start() was called (it may still be waiting for the display); failed = the stream stopped on an error.
+    var started = false
+    private(set) var failed = false
 
     init(displayID: CGDirectDisplayID, device: MTLDevice, window: WindowBinding? = nil) {
         self.displayID = displayID
@@ -124,6 +127,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         isRunning = false
+        failed = true
         Log.info("capture", "display \(displayID) stream stopped: \(error.localizedDescription)")
     }
 }
