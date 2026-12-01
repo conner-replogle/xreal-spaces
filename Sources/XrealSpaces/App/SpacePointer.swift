@@ -34,6 +34,8 @@ final class SpacePointer {
     private var pushSide = -1
     /// A press on a window's content: a click goes back into it, a drag moves it.
     private var pending: (dir: (yaw: Double, pitch: Double), hit: SpaceHit)?
+    /// Mouse events to ignore after entering: the warp onto the glasses' display arrives as one huge delta.
+    private var settle = 0
 
     /// Degrees the dot moves per point of mouse movement; push needed past an outer edge (points);
     /// movement that turns a press on a window into a drag (degrees).
@@ -113,8 +115,11 @@ final class SpacePointer {
         case .keyDown:
             if key == 53 { exit() }                                    // Esc: back to the nearest window
         case .mouseMoved, .leftMouseDragged:
-            dir.yaw += dx * Self.degreesPerPoint
-            dir.pitch = max(-80, min(80, dir.pitch - dy * Self.degreesPerPoint))
+            if settle > 0 { settle -= 1; return false }
+            // One event never moves the dot more than a few degrees (a stray warp delta would fling it away).
+            let cx = max(-60, min(60, dx)), cy = max(-60, min(60, dy))
+            dir.yaw += cx * Self.degreesPerPoint
+            dir.pitch = max(-80, min(80, dir.pitch - cy * Self.degreesPerPoint))
             if let p = pending, hypot(dir.yaw - p.dir.yaw, dir.pitch - p.dir.pitch) > Self.dragThreshold {
                 // The press on a window became a drag: grab it where the press was.
                 pending = nil
@@ -212,6 +217,7 @@ final class SpacePointer {
         }
         active = true
         pending = nil
+        settle = 2
         setGuardEnabled(false)
         glassesWindow()?.ignoresMouseEvents = tap != nil
         let g = CGDisplayBounds(gid)
