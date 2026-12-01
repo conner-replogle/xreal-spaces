@@ -75,8 +75,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var quadTangents: (Double, Double)?
     /// ⌃⌥F: draw for the picture size the glasses actually use (their status line's quad).
     private var fitToQuad = false
-    /// ⌃⌥D: the warp's stable plane: 1.6 m (the reference implementation) or 100 km (XREAL's SDK: rotation only).
-    private let planeDistance = Locked<Float>(1.6)
+    /// The warp's stable plane, as XREAL's SDK sends it: 100 km ahead, i.e. rotation only. At 1.6 m (the reference
+    /// implementation) the glasses add a per-eye parallax correction our centre-drawn frames don't match: the
+    /// screens folded toward the wearer as they moved (fixed 2026-12-01). ⌃⌥D switches back to compare.
+    private let planeDistance = Locked<Float>(100_000)
     private static let hostRenderFlag = "hostRenderEngaged"
     private var imuState = "off"
     private var imuStarted = false

@@ -51,5 +51,5 @@ examined exactly.
 | ⌃⌥P | Frame prediction on/off (default on) |
 | ⌃⌥T | Raw gyro on/off: filter corrections frozen (default off) |
 | ⌃⌥F | Draw for the picture size the glasses actually use (their status line) instead of the calibrated 42.3° |
-| ⌃⌥D | The warp's stable plane: 1.6 m (default) or at infinity, as XREAL's SDK sends (rotation only) |
+| ⌃⌥D | The warp's stable plane: at infinity as XREAL's SDK sends it (default, rotation only) or 1.6 m (folds as you move) |
 | ⌃⌥X | Emergency stop |
