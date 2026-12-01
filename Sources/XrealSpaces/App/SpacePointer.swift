@@ -25,7 +25,7 @@ final class SpacePointer {
     /// The item the pointer is on (the Mac pointer, outside the layer).
     var lastItemID: UUID? { lastItem }
     /// Something else put the pointer on an item (look-to-focus).
-    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; push = 0 }
+    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; push = 0; lastWarp = CACurrentMediaTime() }
     var glassesDisplay: () -> CGDirectDisplayID? = { nil }
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
@@ -179,6 +179,15 @@ final class SpacePointer {
 
     // MARK: Rising out at an outer edge
 
+    /// When we last moved the pointer ourselves: events already in flight then still carry the old position.
+    private var lastWarp = 0.0
+    static let warpSettle = 0.08
+
+    private func warp(_ p: CGPoint) {
+        CGWarpMouseCursorPosition(p)
+        lastWarp = CACurrentMediaTime()
+    }
+
     /// Where the pointer was last on an item (global point) and which item: crossings are worked out from it.
     private var lastLoc: CGPoint?
     private var lastItem: UUID?
@@ -188,6 +197,8 @@ final class SpacePointer {
     /// item next to it in that direction, at the matching spot. With nothing there it is held at the edge,
     /// and pushing on past it rises into the arrange layer.
     private func detectPush(dx: Double, dy: Double, tearing window: PickerWindow? = nil) {
+        // Just moved the pointer: ignore the events queued before it (they'd look like leaving by an edge).
+        if CACurrentMediaTime() - lastWarp < Self.warpSettle { return }
         guard let loc = CGEvent(source: nil)?.location else { return }
         let here = item(at: loc)
         let prev: (ScreenPlacement, CGRect)? = lastItem.flatMap { id in
@@ -232,7 +243,7 @@ final class SpacePointer {
         if window == nil, let (t, uv) = neighbour(of: s, rect: b, at: p, side: side), let tb = shownRect(t) {
             let q = CGPoint(x: min(max(tb.minX + CGFloat(uv.x) * tb.width, tb.minX + 2), tb.maxX - 3),
                             y: min(max(tb.minY + CGFloat(uv.y) * tb.height, tb.minY + 2), tb.maxY - 3))
-            CGWarpMouseCursorPosition(q)
+            warp(q)
             CGAssociateMouseAndMouseCursorPosition(1)
             lastItem = t.id
             lastLoc = q
@@ -244,7 +255,7 @@ final class SpacePointer {
         }
         if push == 0 { Log.info("pointer", "edge \(["left", "right", "up", "down"][side]) of \(name(s)): nothing that way") }
         if warpBack {
-            CGWarpMouseCursorPosition(p)
+            warp(p)
             CGAssociateMouseAndMouseCursorPosition(1)
             lastLoc = p
         }
@@ -334,7 +345,7 @@ final class SpacePointer {
         setGuardEnabled(false)
         glassesWindow()?.ignoresMouseEvents = tap != nil
         let g = CGDisplayBounds(gid)
-        CGWarpMouseCursorPosition(CGPoint(x: g.midX, y: g.midY))
+        warp(CGPoint(x: g.midX, y: g.midY))
         CGAssociateMouseAndMouseCursorPosition(0)          // frozen there; movement still arrives as deltas
         // macOS draws the pointer above every window, and the app in front re-shows it as it moves: while
         // arranging, we are the app in front and hide it ourselves.
@@ -377,7 +388,7 @@ final class SpacePointer {
         if let (s, uv) = landing, let b = shownRect(s) {
             let p = CGPoint(x: b.minX + CGFloat(min(max(uv.x, 0.002), 0.998)) * b.width,
                             y: b.minY + CGFloat(min(max(uv.y, 0.002), 0.998)) * b.height)
-            CGWarpMouseCursorPosition(p)
+            warp(p)
             CGAssociateMouseAndMouseCursorPosition(1)
             space.pointerIsOn(s.id)
             lastItem = s.id
