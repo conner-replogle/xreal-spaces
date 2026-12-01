@@ -217,6 +217,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             self.settings.space = layout
             self.settings.save()
             if self.glassesWindow != nil, !structural { self.arrangeDisplays(glassesID: self.glassesTarget()) }
+            // A new item's display is made once it has been put down: making a display reconfigures every
+            // screen, which mid-carry made the first seconds stutter.
+            if structural, self.holdDisplays { self.displaysPending = true; return }
+            if self.displaysPending, !self.space.carrying, !self.space.isDragging {
+                self.displaysPending = false
+                self.holdDisplays = false
+                self.makePendingDisplays()
+                return
+            }
             if structural, self.screensWanted {
                 Log.info("space", "layout \(layout.name): \(layout.screens.count) screens (\(layout.virtualCount) virtual)")
                 self.createDisplays()
@@ -1054,6 +1063,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         case .addWindow(let w):
             addWindowItem(w)
         case .addScreen:
+            holdDisplays = true
             space.add(ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0, resolution: .landscape1080))
             if let id = space.layout.screens.last?.id { space.carry(id) }
         case .nextTemplate:
@@ -1065,6 +1075,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             space.arrangeInTemplate()
         case .recenter:
             tracker.recenter()
+        }
+    }
+
+    private var holdDisplays = false
+    private var displaysPending = false
+    private var pendingPins: [(UUID, PickerWindow)] = []
+
+    private func makePendingDisplays() {
+        guard screensWanted else { return }
+        Log.info("space", "layout \(space.layout.name): \(space.layout.screens.count) screens (\(space.layout.virtualCount) virtual)")
+        createDisplays()
+        restartCaptures()
+        let pins = pendingPins
+        pendingPins = []
+        // Pin once the display exists.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            for (id, w) in pins { self?.windowPlacer.pin(item: id, window: w) }
         }
     }
 
@@ -1081,13 +1108,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let width = max(800, min(3840, Int(w.size.width) / 2 * 2)), height = max(500, min(2160, (Int(w.size.height) + inset) / 2 * 2))
         let item = ScreenPlacement(source: .virtual(space.layout.virtualCount), widthDegrees: 36, curvature: 0,
                            resolution: VirtualResolution(width: width, height: height), window: w.binding)
+        holdDisplays = space.arranging
         space.add(item)
         let id = space.layout.screens.last?.id
         if let id { space.carry(id) }                   // it rides on the dot until you click a spot
         Log.info("space", "added \(w.binding.appName) — \(w.binding.title) (\(width)x\(height))")
-        // Pin once its display exists.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            if let id { self?.windowPlacer.pin(item: id, window: w) }
+        if let id { pendingPins.append((id, w)) }
+        if !holdDisplays || !space.carrying {
+            holdDisplays = false
+            if displaysPending { displaysPending = false; makePendingDisplays() }
+            else { let pins = pendingPins; pendingPins = []
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    for (i, w) in pins { self?.windowPlacer.pin(item: i, window: w) }
+                } }
         }
     }
 

@@ -167,33 +167,110 @@ final class SpacePointer {
 
     // MARK: Rising out at an outer edge
 
-    /// The pointer pushing past an edge of an item's display that has no neighbour.
+    /// Where the pointer was last on an item (global point) and which item: crossings are worked out from it.
+    private var lastLoc: CGPoint?
+    private var lastItem: UUID?
+
+    /// The pointer on the Mac. Crossing between items is done here, by the space, not by how macOS arranges
+    /// the displays (displays of different sizes can't all touch): off any edge of an item it lands on the
+    /// item next to it in that direction, at the matching spot. With nothing there it is held at the edge,
+    /// and pushing on past it rises into the arrange layer.
     private func detectPush(dx: Double, dy: Double, tearing window: PickerWindow? = nil) {
-        guard var loc = CGEvent(source: nil)?.location else { return }
-        // Crossed onto the glasses' own display (parked left of everything): that was a push left.
-        if let g = glassesDisplay(), CGDisplayBounds(g).contains(loc) {
-            accumulate(side: 0, amount: abs(dx) + 8, at: loc, tearing: window)
+        guard let loc = CGEvent(source: nil)?.location else { return }
+        let here = itemDisplay(containing: loc)
+        let prev: (ScreenPlacement, CGRect)? = lastItem.flatMap { id in
+            space.layout.screens.first { $0.id == id }.flatMap { s in displayFor(s.source).map { (s, shownRect(s, $0)) } }
+        }
+        lastLoc = loc
+        // Still on the shown part of the same item.
+        if let (s, _, b) = here, b.insetBy(dx: -0.5, dy: -0.5).contains(loc), prev == nil || prev!.0.id == s.id {
+            lastItem = s.id
+            var side = -1, amount = 0.0
+            if loc.x <= b.minX + 0.5, dx < 0 { side = 0; amount = -dx }
+            else if loc.x >= b.maxX - 1, dx > 0 { side = 1; amount = dx }
+            else if loc.y <= b.minY + 0.5, dy < 0 { side = 2; amount = -dy }
+            else if loc.y >= b.maxY - 1, dy > 0 { side = 3; amount = dy }
+            guard side >= 0 else { push = 0; return }
+            cross(from: s, rect: b, at: loc, side: side, amount: amount, tearing: window)
             return
         }
-        guard let (_, d, b) = itemDisplay(containing: loc) else { push = 0; return }
-        if loc.y < b.minY {
-            // In a window display's menu bar, which isn't shown: up onto the display above, or back down.
-            if dy < 0, hasNeighbor(d, side: 2) {
-                CGWarpMouseCursorPosition(CGPoint(x: loc.x, y: d.minY - 2))
-            } else {
-                loc.y = b.minY
-                CGWarpMouseCursorPosition(loc)
+        // Left the item it was on: onto another display (macOS crossed), the glasses' display, or a hidden
+        // menu bar strip. Which side it left by decides where it goes.
+        guard let (s, b) = prev else {
+            lastItem = here?.0.id
+            if let g = glassesDisplay(), CGDisplayBounds(g).contains(loc) {
+                accumulate(side: 0, amount: abs(dx) + 8, at: loc, tearing: window)
             }
-            CGAssociateMouseAndMouseCursorPosition(1)
+            return
         }
-        let atLeft = loc.x <= b.minX + 1, atRight = loc.x >= b.maxX - 1, atTop = loc.y <= b.minY + 1, atBottom = loc.y >= b.maxY - 1
-        var side = -1, amount = 0.0
-        if atLeft, dx < 0, !hasNeighbor(d, side: 0) { side = 0; amount = -dx }
-        else if atRight, dx > 0, !hasNeighbor(d, side: 1) { side = 1; amount = dx }
-        else if atTop, dy < 0, !hasNeighbor(d, side: 2) { side = 2; amount = -dy }
-        else if atBottom, dy > 0, !hasNeighbor(d, side: 3) { side = 3; amount = dy }
-        guard side >= 0 else { push = 0; return }
-        accumulate(side: side, amount: amount, at: loc, tearing: window)
+        let over = [b.minX - loc.x, loc.x - b.maxX, b.minY - loc.y, loc.y - b.maxY]
+        let side = over.indices.max { over[$0] < over[$1] }!
+        if window != nil, let h = here, h.0.id != s.id {
+            lastItem = h.0.id                                  // a window being dragged crosses as macOS does
+            return
+        }
+        let edge = CGPoint(x: min(max(loc.x, b.minX), b.maxX - 1), y: min(max(loc.y, b.minY), b.maxY - 1))
+        cross(from: s, rect: b, at: edge, side: side, amount: max(abs(dx), abs(dy), 4), tearing: window, warpBack: true)
+    }
+
+    /// Off `side` (0 left, 1 right, 2 top, 3 bottom) of item `s` at point `p`: onto the item that way in the
+    /// space, else held at the edge (pushing on rises into the layer).
+    private func cross(from s: ScreenPlacement, rect b: CGRect, at p: CGPoint, side: Int, amount: Double,
+                       tearing window: PickerWindow?, warpBack: Bool = false) {
+        if window == nil, let (t, uv) = neighbour(of: s, rect: b, at: p, side: side), let id = displayFor(t.source) {
+            let tb = shownRect(t, id)
+            let q = CGPoint(x: min(max(tb.minX + CGFloat(uv.x) * tb.width, tb.minX + 2), tb.maxX - 3),
+                            y: min(max(tb.minY + CGFloat(uv.y) * tb.height, tb.minY + 2), tb.maxY - 3))
+            CGWarpMouseCursorPosition(q)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            lastItem = t.id
+            lastLoc = q
+            push = 0
+            space.pointerIsOn(t.id)
+            return
+        }
+        if warpBack {
+            CGWarpMouseCursorPosition(p)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            lastLoc = p
+        }
+        accumulate(side: side, amount: amount, at: p, tearing: window)
+    }
+
+    /// The item next to `s` off `side`, looking out from point `p` on it, and where on it (texture uv).
+    private func neighbour(of s: ScreenPlacement, rect b: CGRect, at p: CGPoint, side: Int) -> (ScreenPlacement, SIMD2<Double>)? {
+        let u = Double(min(max((p.x - b.minX) / b.width, 0), 1)), v = Double(min(max((p.y - b.minY) / b.height, 0), 1))
+        let start = direction(on: s, u: u, v: v)
+        let others = space.layout.screens.filter { $0.id != s.id }
+        for step in [1.0, 2.5, 4.5, 7.0, 10.0] {
+            var d = start
+            switch side {
+            case 0: d.yaw -= step
+            case 1: d.yaw += step
+            case 2: d.pitch += step
+            default: d.pitch -= step
+            }
+            if case .content(let id, let uv) = SpaceGeometry.hitTest(SpaceGeometry.ray(yaw: d.yaw, pitch: d.pitch), screens: others,
+                                                                    aspect: space.aspect, includeHandles: false),
+               let t = others.first(where: { $0.id == id }) {
+                return (t, uv)
+            }
+        }
+        return nil
+    }
+
+    /// The direction (yaw, pitch degrees) of texture point (u, v) on an item.
+    private func direction(on s: ScreenPlacement, u: Double, v: Double) -> (yaw: Double, pitch: Double) {
+        let a = space.aspect(s)
+        let hw = s.widthDegrees / 2, hh = s.heightDegrees(aspect: a) / 2
+        let dx: Double, dy: Double
+        if s.isSpherical {
+            dx = (u - 0.5) * 2 * hw; dy = (0.5 - v) * 2 * hh
+        } else {
+            dx = atan((u * 2 - 1) * tan(hw * .pi / 180)) * 180 / .pi
+            dy = atan((1 - v * 2) * tan(hh * .pi / 180)) * 180 / .pi
+        }
+        return SpaceGeometry.angles(of: s.surfacePoint(dx: dx, dy: dy))
     }
 
     private func accumulate(side: Int, amount: Double, at loc: CGPoint, tearing window: PickerWindow?) {
@@ -224,22 +301,6 @@ final class SpacePointer {
         return nil
     }
 
-    /// Whether another display (not the glasses') touches this side (0 left, 1 right, 2 top, 3 bottom).
-    private func hasNeighbor(_ b: CGRect, side: Int) -> Bool {
-        let glasses = glassesDisplay()
-        for d in GlassesLink.activeDisplays() where d.id != glasses {
-            let o = d.bounds
-            if o == b { continue }
-            switch side {
-            case 0: if abs(o.maxX - b.minX) < 2, o.maxY > b.minY, o.minY < b.maxY { return true }
-            case 1: if abs(o.minX - b.maxX) < 2, o.maxY > b.minY, o.minY < b.maxY { return true }
-            case 2: if abs(o.maxY - b.minY) < 2, o.maxX > b.minX, o.minX < b.maxX { return true }
-            default: if abs(o.minY - b.maxY) < 2, o.maxX > b.minX, o.minX < b.maxX { return true }
-            }
-        }
-        return false
-    }
-
     // MARK: Entering and leaving the layer
 
     /// Into the layer; the dot starts at the point the pointer left (its spot on the item), else where you look.
@@ -247,18 +308,8 @@ final class SpacePointer {
         guard !active, let gid = glassesDisplay(), CGDisplayIsInMirrorSet(gid) == 0, glassesWindow() != nil else { return }
         dir = gaze()
         if let (s, b) = itemDisplay(containing: loc).map({ ($0.0, $0.2) }) ?? nearestItemDisplay(to: loc) {
-            let a = space.aspect(s)
-            let hw = s.widthDegrees / 2, hh = s.heightDegrees(aspect: a) / 2
             let u = Double(min(max((loc.x - b.minX) / b.width, 0), 1)), v = Double(min(max((loc.y - b.minY) / b.height, 0), 1))
-            let dx: Double, dy: Double
-            if s.isSpherical {
-                dx = (u - 0.5) * 2 * hw; dy = (0.5 - v) * 2 * hh
-            } else {
-                dx = atan((u * 2 - 1) * tan(hw * .pi / 180)) * 180 / .pi
-                dy = atan((1 - v * 2) * tan(hh * .pi / 180)) * 180 / .pi
-            }
-            let p = SpaceGeometry.angles(of: s.surfacePoint(dx: dx, dy: dy))
-            dir = (p.yaw, p.pitch)
+            dir = direction(on: s, u: u, v: v)
         }
         active = true
         pending = nil
@@ -313,6 +364,8 @@ final class SpacePointer {
             CGWarpMouseCursorPosition(p)
             CGAssociateMouseAndMouseCursorPosition(1)
             space.pointerIsOn(s.id)
+            lastItem = s.id
+            lastLoc = p
             WindowFocus.focusWindow(at: p)                 // the window landed on is in front again
         } else {
             previousApp?.activate()
