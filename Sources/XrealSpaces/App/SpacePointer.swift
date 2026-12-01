@@ -3,9 +3,11 @@ import XrealSpacesCore
 
 /// The pointer between the Mac and the arrange layer.
 ///
-/// - On a window: an ordinary Mac pointer. Edges with a neighbour cross to it (the displays are arranged
-///   like the space). An outer edge holds the pointer; push on past it (`pushToEnter` points) and you rise
-///   into the arrange layer, the dot starting where you left the window.
+/// - On an item: the app steers the Mac pointer itself while the glasses are on (`steer`). macOS's own
+///   pointer is held still; each mouse movement moves our position, the real pointer is put there, and the
+///   event goes on to apps carrying it. Off an edge it continues straight onto the item next to it in the
+///   space (its near edge, the overshoot carried over) in the same movement. An edge with nothing beyond
+///   holds; a sustained push past it (`pushToEnter` points, a pause resets it) rises into the arrange layer.
 /// - In the layer: the Mac pointer is captured (frozen, hidden) and its movement steers a dot through the
 ///   space. Click a window to go back into it at that spot; drag a window (bar or body) to move it; corners
 ///   resize; × closes; the toolbar and slots work as usual. Esc goes back to the nearest window.
@@ -25,7 +27,7 @@ final class SpacePointer {
     /// The item the pointer is on (the Mac pointer, outside the layer).
     var lastItemID: UUID? { lastItem }
     /// Something else put the pointer on an item (look-to-focus).
-    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; push = 0; lastWarp = CACurrentMediaTime() }
+    func noteOn(_ id: UUID, at p: CGPoint) { lastItem = id; lastLoc = p; pos = p; push = 0; lastWarp = CACurrentMediaTime() }
     var glassesDisplay: () -> CGDirectDisplayID? = { nil }
     var glassesWindow: () -> NSWindow? = { nil }
     /// Pause/resume the cursor guard (it would push the pointer off the glasses display).
@@ -76,6 +78,7 @@ final class SpacePointer {
 
     func stop() {
         exit()
+        releaseSteering()
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
         if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
@@ -89,7 +92,8 @@ final class SpacePointer {
     private func startTap() -> Bool {
         guard tap == nil else { return true }
         let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDragged,
-                                    .rightMouseDown, .rightMouseUp, .scrollWheel, .keyDown]
+                                    .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+                                    .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel, .keyDown]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, info in
             guard let info else { return Unmanaged.passUnretained(event) }
@@ -117,6 +121,8 @@ final class SpacePointer {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return true
         }
+        if !active, tap != nil, type != .keyDown, shouldSteer() { return steer(type, e) }
+        if !active, steering { releaseSteering() }
         let key = type == .keyDown ? Int(e.getIntegerValueField(.keyboardEventKeycode)) : nil
         return handle(type: type, dx: Double(e.getIntegerValueField(.mouseEventDeltaX)),
                       dy: Double(e.getIntegerValueField(.mouseEventDeltaY)), key: key)
@@ -177,7 +183,99 @@ final class SpacePointer {
         return false                                                   // nothing reaches other apps while arranging
     }
 
-    // MARK: Rising out at an outer edge
+    // MARK: Steering the Mac pointer
+
+    /// Our pointer position (global points) while steering, and whether macOS's own pointer is held.
+    private var pos: CGPoint?
+    private var steering = false
+    private var lastPushTime = 0.0
+
+    private func shouldSteer() -> Bool { glassesWindow() != nil && !space.layout.screens.isEmpty }
+
+    private func releaseSteering() {
+        guard steering else { return }
+        steering = false
+        pos = nil
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
+    /// Every mouse event while the glasses are on: moves our position by the event's movement, puts the
+    /// pointer there, and passes the event on carrying it. False = swallowed (rose into the layer).
+    private func steer(_ type: CGEventType, _ e: CGEvent) -> Bool {
+        if !steering || pos == nil {
+            steering = true
+            pos = e.location
+            if currentItem() == nil { lastItem = (item(at: e.location) ?? nearestItemDisplay(to: e.location))?.0.id }
+            CGAssociateMouseAndMouseCursorPosition(0)
+        }
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            var tearing: PickerWindow?
+            if type == .leftMouseDragged, let p = pressed, let now = WindowPlacer.bounds(of: p.window.windowID),
+               now.origin != p.frame.origin { tearing = p.window }
+            move(dx: e.getDoubleValueField(.mouseEventDeltaX), dy: e.getDoubleValueField(.mouseEventDeltaY), tearing: tearing)
+            if active { return false }                          // rose into the layer
+            if let p = pos { CGWarpMouseCursorPosition(p) }
+        case .leftMouseDown:
+            pressed = pos.flatMap { WindowPlacer.window(at: $0) }.flatMap { w in WindowPlacer.bounds(of: w.windowID).map { (w, $0) } }
+        case .leftMouseUp:
+            pressed = nil
+            push = 0
+        default: break
+        }
+        if let p = pos { e.location = p }
+        return true
+    }
+
+    /// The item the pointer is on and its shown rect.
+    private func currentItem() -> (ScreenPlacement, CGRect)? {
+        guard let id = lastItem, let s = space.layout.screens.first(where: { $0.id == id }), let b = shownRect(s) else { return nil }
+        return (s, b)
+    }
+
+    private func move(dx: Double, dy: Double, tearing: PickerWindow?) {
+        guard let start = pos else { return }
+        guard let (s, b) = currentItem() ?? nearestItemDisplay(to: start) else { pos = CGPoint(x: start.x + dx, y: start.y + dy); return }
+        lastItem = s.id
+        let inner = CGRect(x: b.minX, y: b.minY, width: max(1, b.width - 1), height: max(1, b.height - 1))
+        let p = CGPoint(x: start.x + dx, y: start.y + dy)
+        if inner.contains(p) {
+            pos = p
+            push = 0
+            return
+        }
+        let over = [inner.minX - p.x, p.x - inner.maxX, inner.minY - p.y, p.y - inner.maxY]
+        let side = over.indices.max { over[$0] < over[$1] }!
+        let edge = CGPoint(x: min(max(p.x, inner.minX), inner.maxX), y: min(max(p.y, inner.minY), inner.maxY))
+        if tearing == nil, let (t, uv) = neighbour(of: s, rect: b, at: edge, side: side), let tb = shownRect(t) {
+            // Straight on: the next item's near edge, as far in as the movement went past this one's.
+            let o = CGFloat(min(max(over[side], 0), 24))
+            var q = CGPoint(x: tb.minX + CGFloat(uv.x) * tb.width, y: tb.minY + CGFloat(uv.y) * tb.height)
+            switch side {
+            case 0: q.x = tb.maxX - 1 - o
+            case 1: q.x = tb.minX + o
+            case 2: q.y = tb.maxY - 1 - o
+            default: q.y = tb.minY + o
+            }
+            q.x = min(max(q.x, tb.minX), tb.maxX - 1)
+            q.y = min(max(q.y, tb.minY), tb.maxY - 1)
+            pos = q
+            lastItem = t.id
+            push = 0
+            CGWarpMouseCursorPosition(q)
+            space.pointerIsOn(t.id)
+            onEnterItem(t, q)
+            return
+        }
+        // Nothing that way: held at the edge. A sustained push rises into the layer (a pause starts over).
+        pos = edge
+        let now = CACurrentMediaTime()
+        if now - lastPushTime > 0.3 { push = 0 }
+        lastPushTime = now
+        accumulate(side: side, amount: max(over[side], 0), at: edge, tearing: tearing)
+    }
+
+    // MARK: Rising out at an outer edge (event monitors only, without the event tap)
 
     /// When we last moved the pointer ourselves: events already in flight then still carry the old position.
     private var lastWarp = 0.0
@@ -379,7 +477,7 @@ final class SpacePointer {
         active = false
         pending = nil
         dropOnRelease = false
-        CGAssociateMouseAndMouseCursorPosition(1)
+        if !steering { CGAssociateMouseAndMouseCursorPosition(1) }
         NSCursor.unhide()
         CursorVisibility.show()
         var landing: (ScreenPlacement, SIMD2<Double>)?
@@ -399,10 +497,11 @@ final class SpacePointer {
             let p = CGPoint(x: b.minX + CGFloat(min(max(uv.x, 0.002), 0.998)) * b.width,
                             y: b.minY + CGFloat(min(max(uv.y, 0.002), 0.998)) * b.height)
             warp(p)
-            CGAssociateMouseAndMouseCursorPosition(1)
+            if !steering { CGAssociateMouseAndMouseCursorPosition(1) }
             space.pointerIsOn(s.id)
             lastItem = s.id
             lastLoc = p
+            pos = p
             onEnterItem(s, p)                              // the window landed on is in front again
         } else {
             previousApp?.activate()
