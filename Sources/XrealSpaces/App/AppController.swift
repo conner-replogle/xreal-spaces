@@ -209,6 +209,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             guard let self else { return }
             self.settings.space = layout
             self.settings.save()
+            if self.glassesWindow != nil, !structural { self.arrangeDisplays(glassesID: self.glassesTarget()) }
             if structural, self.screensWanted {
                 Log.info("space", "layout \(layout.name): \(layout.screens.count) screens (\(layout.virtualCount) virtual)")
                 self.createDisplays()
@@ -286,8 +287,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             }
         }
         if let g = glassesWindow.flatMap({ _ in glassesTarget() }) {
-            DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: g)
+            arrangeDisplays(glassesID: g)
         }
+    }
+
+    /// The Mac's displays arranged like the space: the pointer crosses to the item in the direction it moves.
+    private func arrangeDisplays(glassesID: CGDirectDisplayID?) {
+        let items = space.layout.screens.compactMap { s -> (id: CGDirectDisplayID, yaw: Double, pitch: Double, heightDegrees: Double)? in
+            guard let id = displayID(for: s.source) else { return nil }
+            return (id, s.yaw, s.pitch, s.heightDegrees(aspect: space.aspect(s)))
+        }
+        DisplayArranger.arrangeSpatially(items: items, glassesID: glassesID)
     }
 
     /// Virtual screens exist only while something shows them, so windows are never stranded.
@@ -353,7 +363,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         } else if let w = glassesWindow, let target = glassesTarget(), let screen = GlassesLink.screen(for: target) {
             cursorGuard.blockedDisplay = target
             // Re-apply after macOS restores a remembered arrangement (no-op when already correct).
-            DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: target)
+            arrangeDisplays(glassesID: target)
             w.setFrame(screen.frame, display: true)
             logGlassesGeometry()
         } else if glassesSession, glassesTarget() == nil {
@@ -463,7 +473,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         glassesWindow = window
         Log.info("app", "rendering on display \(id) \(screen.localizedName) \(screen.frame) after \(startAttempts) steps")
-        DisplayArranger.arrange(virtualIDs: displays.displayIDs, glassesID: id)
+        arrangeDisplays(glassesID: id)
         cursorGuard.blockedDisplay = id
         cursorGuard.fallbackDisplay = mirrorSourceID() ?? CGMainDisplayID()
         cursorGuard.start()

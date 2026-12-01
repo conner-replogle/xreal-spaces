@@ -38,6 +38,11 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
     public var curvature: Double
     /// Resolution for virtual screens (ignored for the main display).
     public var resolution: VirtualResolution?
+    /// When set, this item shows one app window: its virtual display is sized to the window, which the app
+    /// moves onto it and keeps filling it.
+    public var window: WindowBinding?
+    /// The template slot the item sits in (nil = placed freely).
+    public var slot: Int?
 
     public init(id: UUID = UUID(), source: ScreenSource, yaw: Double = 0, pitch: Double = 0, distance: Double = 1.5,
                 widthDegrees: Double = 40, curvature: Double = 1, resolution: VirtualResolution? = nil) {

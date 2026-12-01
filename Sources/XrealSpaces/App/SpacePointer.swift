@@ -64,7 +64,8 @@ final class SpacePointer {
             updateInSpace(at: loc)
             return local
         }
-        if e.type == .mouseMoved { detectEdgePush(at: loc, dx: e.deltaX, dy: e.deltaY) }
+        // Entering the space by pushing past an edge is gone: edges now cross to the neighbouring item
+        // (displays arranged like the space); the arrange layer is entered with Fn.
         return false
     }
 

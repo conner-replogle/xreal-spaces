@@ -884,3 +884,58 @@ import simd
         #expect(far.yaw == 97 && far.pitch == -32)
     }
 }
+
+@Suite struct TemplateTests {
+    @Test func gridSlotsDoNotOverlapAndCentreIsStraightAhead() {
+        let t = SpaceTemplate.grid3x3
+        #expect(t.slots.count == 9)
+        #expect(t.slots[4].yaw == 0 && t.slots[4].pitch == 0)
+        for i in t.slots.indices { for j in t.slots.indices where i < j {
+            let a = t.slots[i], b = t.slots[j]
+            let apartX = abs(a.yaw - b.yaw) >= (a.widthDegrees + b.widthDegrees) / 2 + 1.99
+            let apartY = abs(a.pitch - b.pitch) >= (a.heightDegrees + b.heightDegrees) / 2 + 1.99
+            #expect(apartX || apartY, "slots \(i) and \(j) overlap")
+        } }
+    }
+
+    @Test func dropsIntoTheSlotUnderThePointerAndFitsPortrait() throws {
+        let t = SpaceTemplate.grid3x3
+        let right = try #require(t.slot(at: 41, pitch: -3))
+        #expect(right == 5)
+        #expect(t.slot(at: 0, pitch: 80) == nil)
+        let item = ScreenPlacement(source: .virtual(0), yaw: 7, pitch: 9, widthDegrees: 50)
+        let landscape = t.place(item, inSlot: 5, aspect: 9.0 / 16)
+        #expect(landscape.yaw == 38 && landscape.pitch == 0 && landscape.widthDegrees == 36 && landscape.slot == 5)
+        let portrait = t.place(item, inSlot: 5, aspect: 16.0 / 9)
+        #expect(abs(portrait.heightDegrees(aspect: 16.0 / 9) - t.slots[5].heightDegrees) < 1e-9)
+        #expect(t.freeSlot(among: [landscape]) == 4)
+    }
+}
+
+@Suite struct SpatialArrangementTests {
+    func item(_ k: Int, _ yaw: Double, _ pitch: Double) -> SpatialArrangement.Item {
+        .init(key: k, yaw: yaw, pitch: pitch, heightDegrees: 20, size: CGSize(width: 1920, height: 1080))
+    }
+
+    @Test func gridMirrorsTheSpace() {
+        // 3x3: keys row-major from top-left; the centre (4) is the anchor at the origin.
+        var items: [SpatialArrangement.Item] = []
+        for r in 0..<3 { for c in 0..<3 { items.append(item(r * 3 + c, Double(c - 1) * 38, Double(1 - r) * 22)) } }
+        let o = SpatialArrangement.plan(items, anchorKey: 4)
+        #expect(o[4] == CGPoint(x: 0, y: 0))
+        #expect(o[5] == CGPoint(x: 1920, y: 0))       // right of centre: touching on the right
+        #expect(o[3] == CGPoint(x: -1920, y: 0))
+        #expect(o[1] == CGPoint(x: 0, y: -1080))      // above: touching on top
+        #expect(o[7] == CGPoint(x: 0, y: 1080))
+        #expect(o[0] == CGPoint(x: -1920, y: -1080))
+    }
+
+    @Test func mixedSizesStillTouch() {
+        var a = item(0, 0, 0); a.size = CGSize(width: 1728, height: 1117)   // MacBook in the middle
+        let b = item(1, 40, 0), c = item(2, 0, 24)                         // right, and above
+        let o = SpatialArrangement.plan([a, b, c], anchorKey: 0)
+        #expect(o[0] == CGPoint(x: 0, y: 0))
+        #expect(o[1]!.x == 1728)                                            // touching the MacBook's right edge
+        #expect(o[2]!.y + 1080 == o[0]!.y)                                  // directly above, touching
+    }
+}

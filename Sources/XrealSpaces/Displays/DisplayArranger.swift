@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import XrealSpacesCore
 
 /// Keeps the desktop arrangement sane while rendering on the glasses:
 /// MacBook → XR Screen 1 → XR Screen 2 left-to-right, glasses' physical display parked out of the way.
@@ -15,6 +16,44 @@ enum DisplayArranger {
         }
         let glasses = glassesSize.map { CGPoint(x: main.minX - $0.width, y: main.minY) }
         return (virtual, glasses)
+    }
+
+    /// Arranges the displays to mirror the space (SpatialArrangement): moving the pointer off an item's edge
+    /// lands on the item in that direction. `items`: each placed item's display with its angles. The main
+    /// display stays at the origin; if it isn't in the space it goes below everything. The glasses' own
+    /// display is parked off the top-left item, where the cursor guard keeps the pointer out.
+    @discardableResult
+    static func arrangeSpatially(items: [(id: CGDirectDisplayID, yaw: Double, pitch: Double, heightDegrees: Double)],
+                                 glassesID: CGDirectDisplayID?) -> Bool {
+        let mainID = CGMainDisplayID()
+        guard mainID != glassesID else { return false }
+        var list = items.filter { $0.id != glassesID }
+        if !list.contains(where: { $0.id == mainID }) {
+            let lowest = list.map { $0.pitch - $0.heightDegrees / 2 }.min() ?? 0
+            list.append((mainID, 0, lowest - 30, 20))
+        }
+        var seen = Set<CGDirectDisplayID>()
+        list = list.filter { seen.insert($0.id).inserted }
+        let entries = list.map { SpatialArrangement.Item(key: Int($0.id), yaw: $0.yaw, pitch: $0.pitch, heightDegrees: $0.heightDegrees,
+                                                          size: CGDisplayBounds($0.id).size) }
+        var plan = SpatialArrangement.plan(entries, anchorKey: Int(mainID))
+        if let g = glassesID, let corner = plan.min(by: { ($0.value.y, $0.value.x) < ($1.value.y, $1.value.x) }) {
+            let gs = CGDisplayBounds(g).size
+            plan[Int(g)] = CGPoint(x: corner.value.x - gs.width, y: corner.value.y)
+        }
+        let needed = plan.filter { key, o in
+            let b = CGDisplayBounds(CGDirectDisplayID(key))
+            return abs(b.minX - o.x) > 1 || abs(b.minY - o.y) > 1
+        }
+        guard !needed.isEmpty else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        for (key, o) in plan where CGDirectDisplayID(key) != mainID {
+            CGConfigureDisplayOrigin(config, CGDirectDisplayID(key), Int32(o.x), Int32(o.y))
+        }
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        Log.info("arrange", "spatial: " + plan.map { "\($0.key)@\(Int($0.value.x)),\(Int($0.value.y))" }.sorted().joined(separator: " ") + ": \(err.rawValue)")
+        return err == .success
     }
 
     /// Applies the arrangement for this session if it differs. Returns true if anything changed.
