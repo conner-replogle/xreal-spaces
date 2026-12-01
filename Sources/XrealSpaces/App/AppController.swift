@@ -75,6 +75,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var quadTangents: (Double, Double)?
     /// ⌃⌥F: draw for the picture size the glasses actually use (their status line's quad).
     private var fitToQuad = false
+    /// ⌃⌥D: the warp's stable plane: 1.6 m (the reference implementation) or 100 km (XREAL's SDK: rotation only).
+    private let planeDistance = Locked<Float>(1.6)
     private static let hostRenderFlag = "hostRenderEngaged"
     private var imuState = "off"
     private var imuStarted = false
@@ -163,6 +165,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             },
             HotKey(keyCode: UInt32(kVK_ANSI_F), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
                 MainActor.assumeIsolated { self?.toggleFitToQuad() }
+            },
+            HotKey(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated { self?.togglePlane() }
             },
         ].compactMap { $0 }
         // ⌃⌥X = emergency stop: take the 3D view off the glasses immediately.
@@ -877,11 +882,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 frameTangents.withLock { $0 = t }
                 v.hostTangents = t
                 let counter = FrameCounter()
-                v.hostRecord = { [hostLink, frameTangents] q, width in
+                v.hostRecord = { [hostLink, frameTangents, planeDistance] q, width in
                     let named = hostLink.isFed
                     let (fx, fy) = frameTangents.withLock { $0 }
                     return HostRender.recordRow(named ? HostRender.xyzw(q) : SIMD4(0, 0, 0, 1), tanX: Float(fx), tanY: Float(fy),
-                                                poseNs: 0, frame: counter.next(), named: named, width: width)
+                                                poseNs: 0, frame: counter.next(), named: named, width: width,
+                                                planeDistance: planeDistance.withLock { $0 })
                 }
                 v.onRecordCheck = { ok, w, h in
                     Log.info("hostrender", ok ? "frame record check: decodes exactly (\(w)x\(h) drawable)"
@@ -1034,6 +1040,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     @objc private func toggleSeeThrough() {
         settings.seeThrough.toggle(); settings.save()
         space.seeThroughEnabled = settings.seeThrough
+    }
+
+    @objc private func togglePlane() {
+        let d = planeDistance.withLock { $0 = $0 < 10 ? 100_000 : 1.6; return $0 }
+        note(d < 10 ? "plane 1.6 m" : "plane at infinity (XREAL)")
     }
 
     @objc private func toggleFitToQuad() {

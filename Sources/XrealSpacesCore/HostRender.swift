@@ -126,11 +126,13 @@ public enum HostRender {
     /// tangents (left < 0 < right, bottom < 0 < top) for the whole picture, a plane 1.6 m ahead, full late
     /// warp. `named`: the GUID that points the glasses at our pose stream; without it the record says "no
     /// turn" and `q` must be identity.
-    public static func payload(_ q: SIMD4<Float>, tanX: Float, tanY: Float, poseNs: UInt64, frame: UInt64, named: Bool) -> [UInt8] {
+    /// `planeDistance`: the warp's stable plane, metres ahead (XREAL's own SDK sends 100 km: rotation only).
+    public static func payload(_ q: SIMD4<Float>, tanX: Float, tanY: Float, poseNs: UInt64, frame: UInt64, named: Bool,
+                               planeDistance: Float = 1.6) -> [UInt8] {
         var pose = Proto(), fov = Proto(), point = Proto(), normal = Proto(), eye = Proto(), body = Proto()
         pose.message(1, Proto()); pose.message(2, Proto.rotation(q))
         fov.float(1, -tanX); fov.float(2, tanX); fov.float(3, tanY); fov.float(4, -tanY)
-        point.float(3, -planeMetres)
+        point.float(3, -planeDistance)
         normal.float(3, 1)
         body.varint(3, warpFull); body.varint(7, poseNs)
         if named { body.varint(4, guidHigh); body.varint(5, definition3DoF) }
@@ -165,8 +167,10 @@ public enum HostRender {
 
     /// The record as one BGRA8 row `width` pixels wide (white / black, opaque), to be written over the
     /// frame's top `recordRows` rows. Nil if it doesn't fit.
-    public static func recordRow(_ q: SIMD4<Float>, tanX: Float, tanY: Float, poseNs: UInt64, frame: UInt64, named: Bool, width: Int) -> [UInt8]? {
-        guard let row = bits(for: payload(q, tanX: tanX, tanY: tanY, poseNs: poseNs, frame: frame, named: named), width: width) else { return nil }
+    public static func recordRow(_ q: SIMD4<Float>, tanX: Float, tanY: Float, poseNs: UInt64, frame: UInt64, named: Bool, width: Int,
+                                 planeDistance: Float = 1.6) -> [UInt8]? {
+        guard let row = bits(for: payload(q, tanX: tanX, tanY: tanY, poseNs: poseNs, frame: frame, named: named, planeDistance: planeDistance),
+                             width: width) else { return nil }
         var out = [UInt8](repeating: 0, count: width * 4)
         for i in 0..<width {
             let v: UInt8 = row[i] == 1 ? 255 : 0
