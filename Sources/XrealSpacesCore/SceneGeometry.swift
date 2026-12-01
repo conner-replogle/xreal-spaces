@@ -16,6 +16,14 @@ extension ScreenPlacement {
     /// in the anchored frame. Consistent with `project` and `mesh`.
     public func surfacePoint(dx: Double, dy: Double, push: Double = 0) -> SIMD3<Double> {
         let r = distance - push
+        if surface == .lampshade {
+            // dx, dy are lengths along the surface (as degrees at its radius) from the screen's centre.
+            let R = distance
+            let t = (pitch + dy) * .pi / 180 * R
+            let rho = Lampshade.profile(t, radius: R).rho
+            let theta = yaw * .pi / 180 + dx * .pi / 180 * R / rho
+            return Lampshade.point(theta: theta, t: t, radius: R) * (r / R)
+        }
         if isSpherical { return orientation.act(SpaceGeometry.ray(yaw: dx, pitch: dy)) * r }
         let ax = dx * .pi / 180, ay = dy * .pi / 180
         let cyl = SIMD3(r * sin(ax), r * tan(ay), -r * cos(ax))
@@ -132,6 +140,29 @@ extension OverlayGeometry {
         for pitch in stride(from: -80.0, through: 80, by: 5) where pitch.truncatingRemainder(dividingBy: 10) == 0 || abs(pitch) <= 20 {
             let c = color(pitch, special: horizon)
             for yaw in stride(from: -180.0, to: 180, by: 1) { out += [ColoredVertex(p(yaw, pitch), c), ColoredVertex(p(yaw + 1, pitch), c)] }
+        }
+        return out
+    }
+
+    /// The reference grid on the cylinder-and-cones surface: lines of azimuth every 10° and rings every 10°
+    /// of arc (5° near straight ahead), the eye-level ring and straight-ahead line bright, band edges marked.
+    public static func referenceLampshade(radius R: Double = 2.5) -> [ColoredVertex] {
+        let minor = SIMD4<Float>(0.30, 0.34, 0.40, 1), major = SIMD4<Float>(0.55, 0.62, 0.72, 1)
+        let horizon = SIMD4<Float>(0.35, 0.85, 0.55, 1), ahead = SIMD4<Float>(0.95, 0.75, 0.30, 1)
+        let edge = SIMD4<Float>(0.75, 0.45, 0.85, 1)
+        var out: [ColoredVertex] = []
+        func p(_ yawDeg: Double, _ arcDeg: Double) -> SIMD3<Double> {
+            Lampshade.point(theta: yawDeg * .pi / 180, t: arcDeg * .pi / 180 * R, radius: R)
+        }
+        for yaw in stride(from: -180.0, to: 180, by: 5) where yaw.truncatingRemainder(dividingBy: 10) == 0 || abs(yaw) <= 20 {
+            let c = yaw == 0 ? ahead : (yaw.truncatingRemainder(dividingBy: 10) == 0 ? major : minor)
+            for a in stride(from: -80.0, to: 80, by: 1) { out += [ColoredVertex(p(yaw, a), c), ColoredVertex(p(yaw, a + 1), c)] }
+        }
+        var rings = Array(stride(from: -80.0, through: 80, by: 5)).filter { $0.truncatingRemainder(dividingBy: 10) == 0 || abs($0) <= 20 }
+        rings += [Lampshade.bandDegrees, -Lampshade.bandDegrees]
+        for a in rings {
+            let c = a == 0 ? horizon : (abs(a) == Lampshade.bandDegrees ? edge : (a.truncatingRemainder(dividingBy: 10) == 0 ? major : minor))
+            for yaw in stride(from: -180.0, to: 180, by: 1) { out += [ColoredVertex(p(yaw, a), c), ColoredVertex(p(yaw + 1, a), c)] }
         }
         return out
     }

@@ -33,6 +33,8 @@ struct Settings: Codable, Equatable {
     var seeThrough = true
     /// Grid placement: dragged screens snap into rows and columns (edge to edge, 2° gaps). Off: free.
     var gridPlacement = true
+    /// The surface curved screens lie on: 2 = cylinder with cones above and below (default), 1 = sphere.
+    var screenSurface = 2.0
     /// Move the pointer to the screen you look at after a short dwell.
     var lookToFocus = true
     /// Diagonal field of view of the glasses, degrees (XREAL 1S ≈ 52°).

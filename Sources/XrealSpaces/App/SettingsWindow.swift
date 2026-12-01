@@ -127,6 +127,10 @@ struct SettingsView: View {
 
     private var interactionTab: some View {
         Form {
+            Picker("Screen surface", selection: Binding(get: { m.s.screenSurface }, set: { v in m.set { $0.screenSurface = v } })) {
+                Text("Cylinder with cones above and below").tag(2.0)
+                Text("Sphere").tag(1.0)
+            }
             Toggle("Grid placement — screens snap into rows and columns (off: free placement)", isOn: Binding(get: { m.s.gridPlacement }, set: { v in m.set { $0.gridPlacement = v } }))
             Toggle("Look to focus — the pointer moves to the screen you look at", isOn: Binding(get: { m.s.lookToFocus }, set: { v in m.set { $0.lookToFocus = v } }))
             Toggle("See-through when looking down at the keyboard or phone", isOn: Binding(get: { m.s.seeThrough }, set: { v in m.set { $0.seeThrough = v } }))

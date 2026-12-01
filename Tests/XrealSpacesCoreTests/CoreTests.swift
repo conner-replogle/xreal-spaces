@@ -884,3 +884,39 @@ import simd
         #expect(far.yaw == 97 && far.pitch == -32)
     }
 }
+
+@Suite struct LampshadeTests {
+    func screen(yaw: Double, pitch: Double, width: Double = 40) -> ScreenPlacement {
+        ScreenPlacement(source: .mainDisplay, yaw: yaw, pitch: pitch, distance: 1.5, widthDegrees: width, curvature: 2)
+    }
+
+    @Test func pointsRoundTripOnCylinderAndCones() throws {
+        for (yaw, pitch) in [(0.0, 0.0), (30.0, 10.0), (-50.0, 30.0), (15.0, -35.0)] {
+            let s = screen(yaw: yaw, pitch: pitch)
+            for (dx, dy) in [(0.0, 0.0), (15.0, 8.0), (-18.0, -9.0)] {
+                let hit = try #require(s.project(simd_normalize(s.surfacePoint(dx: dx, dy: dy)), aspect: 9.0 / 16))
+                #expect(abs(hit.dx - dx) < 1e-6 && abs(hit.dy - dy) < 1e-6, "\(yaw),\(pitch): \(dx),\(dy) → \(hit.dx),\(hit.dy)")
+            }
+        }
+    }
+
+    @Test func screensAreUnstretched() {
+        // Along the surface, 1° of screen is R·1° of length, horizontally and vertically, on the cylinder and the cones.
+        for pitch in [0.0, 28.0, -30.0] {
+            let s = screen(yaw: 0, pitch: pitch)
+            let step = 0.5 * .pi / 180 * 1.5
+            let h = simd_distance(s.surfacePoint(dx: 0, dy: 0), s.surfacePoint(dx: 0.5, dy: 0))
+            let v = simd_distance(s.surfacePoint(dx: 0, dy: 0), s.surfacePoint(dx: 0, dy: 0.5))
+            #expect(abs(h - step) / step < 0.01 && abs(v - step) / step < 0.01, "pitch \(pitch): \(h) \(v) vs \(step)")
+        }
+    }
+
+    @Test func conesLeanInAndStackingIsExact() {
+        let mid = screen(yaw: 0, pitch: 0)
+        let top = mid.surfacePoint(dx: 0, dy: 30), bottom = mid.surfacePoint(dx: 0, dy: -30)
+        #expect(hypot(top.x, top.z) < 1.5 - 0.1 && hypot(bottom.x, bottom.z) < 1.5 - 0.1)   // beyond the band, closer to the axis
+        let moving = screen(yaw: 1.5, pitch: 26)                                           // drag near "above"
+        let s = LayoutSnap.snapMove(moving, others: [mid], aspect: { _ in 9.0 / 16 })
+        #expect(abs(s.yaw) < 1e-9 && abs(s.pitch - 24.5) < 1e-9, "\(s.yaw) \(s.pitch)")   // 11.25 + 2 + 11.25 along the surface
+    }
+}

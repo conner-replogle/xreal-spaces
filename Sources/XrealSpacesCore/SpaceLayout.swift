@@ -50,8 +50,11 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
         simd_quatd(angle: -yaw * .pi / 180, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: pitch * .pi / 180, axis: SIMD3(1, 0, 0))
     }
 
-    /// Curved screens are patches of the sphere around the viewer: every point the same distance away,
-    /// spanning `widthDegrees` × `widthDegrees·aspect` of angle about the screen's centre.
+    /// The surface the screen lies on, from `curvature`: 0 flat, 1 sphere, 2 cylinder with cones above and below.
+    public var surface: ScreenSurface { curvature < 0.5 ? .flat : (curvature < 1.5 ? .sphere : .lampshade) }
+
+    /// Curved screens (sphere or cylinder-and-cones) are laid on a surface around the viewer, spanning
+    /// `widthDegrees` × `widthDegrees·aspect` (as angles at the surface's radius).
     public var isSpherical: Bool { curvature >= 0.5 }
 
     /// Vertical angle the screen spans for a content aspect (height / width).
@@ -63,7 +66,7 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
 
     /// Triangle-strip mesh (positions in the anchored frame, uv 0…1).
     public func mesh(aspect: Double, segments: Int = 48) -> [ScreenVertex] {
-        if isSpherical { return sphereMesh(aspect: aspect, columns: segments, rows: max(8, segments / 2)) }
+        if isSpherical { return gridMesh(aspect: aspect, columns: segments, rows: max(8, segments / 2)) }
         var l = ScreenLayout()
         l.radius = distance
         l.screenSpanDegrees = widthDegrees
@@ -78,11 +81,11 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// A sphere patch as one triangle strip (rows joined by degenerate triangles).
-    func sphereMesh(aspect: Double, columns: Int, rows: Int) -> [ScreenVertex] {
-        let w = widthDegrees, h = heightDegrees(aspect: aspect), q = orientation
+    /// A curved screen as one triangle strip (rows joined by degenerate triangles).
+    func gridMesh(aspect: Double, columns: Int, rows: Int) -> [ScreenVertex] {
+        let w = widthDegrees, h = heightDegrees(aspect: aspect)
         func vertex(_ u: Double, _ v: Double) -> ScreenVertex {
-            let p = q.act(SpaceGeometry.ray(yaw: (u - 0.5) * w, pitch: (0.5 - v) * h)) * distance
+            let p = surfacePoint(dx: (u - 0.5) * w, dy: (0.5 - v) * h)
             return ScreenVertex(position: SIMD4(Float(p.x), Float(p.y), Float(p.z), 1), uv: SIMD2(Float(u), Float(v)))
         }
         var out: [ScreenVertex] = []
@@ -103,6 +106,19 @@ public struct ScreenPlacement: Codable, Equatable, Identifiable, Sendable {
     /// angular offsets from the screen centre in degrees (x right, y up) and texture coordinates.
     public func project(_ ray: SIMD3<Double>, aspect: Double) -> (dx: Double, dy: Double, uv: SIMD2<Double>)? {
         let d = orientation.inverse.act(simd_normalize(ray))
+        if surface == .lampshade {
+            let r = simd_normalize(ray)
+            let R = distance
+            let t = Lampshade.arc(forElevation: asin(max(-1, min(1, r.y))), radius: R)
+            let rho = Lampshade.profile(t, radius: R).rho
+            var dTheta = atan2(r.x, -r.z) - yaw * .pi / 180
+            while dTheta > .pi { dTheta -= 2 * .pi }
+            while dTheta < -.pi { dTheta += 2 * .pi }
+            let dx = dTheta * rho / R * 180 / .pi, dy = (t / R) * 180 / .pi - pitch
+            guard abs(dx) < 170 else { return nil }
+            let hw = widthDegrees / 2, hh = heightDegrees(aspect: aspect) / 2
+            return (dx, dy, SIMD2((dx + hw) / (2 * hw), (hh - dy) / (2 * hh)))
+        }
         guard d.z < -1e-6 else { return nil }                // behind the viewer relative to this screen
         if isSpherical {
             let dx = atan2(d.x, -d.z) * 180 / .pi, dy = asin(max(-1, min(1, d.y))) * 180 / .pi
@@ -357,5 +373,44 @@ public enum LayoutSnap {
         }
         out.pitch = max(-60, min(60, bestY?.v ?? (original.pitch / step).rounded() * step))
         return out
+    }
+}
+
+
+public enum ScreenSurface: Sendable, Equatable { case flat, sphere, lampshade }
+
+/// The cylinder-and-cones surface ("lampshade"): a cylinder of radius R around the viewer for ±`band` (as
+/// arc at R), continued above and below by cones leaning in toward the viewer by `coneTilt`. Both unroll
+/// flat, so screens lie on it unstretched: vertical edges straight, text curved only around the viewer,
+/// upper and lower rows tilted to face the eyes. Positions along it are arc lengths (here in degrees at R).
+public enum Lampshade {
+    public static let bandDegrees = 18.0
+    public static let coneTiltDegrees = 30.0
+
+    /// The surface's profile at arc length `t` (metres from eye level along the surface): radius from the
+    /// vertical axis and height.
+    public static func profile(_ t: Double, radius R: Double) -> (rho: Double, y: Double) {
+        let h = R * bandDegrees * .pi / 180
+        if abs(t) <= h { return (R, t) }
+        let s = abs(t) - h, a = coneTiltDegrees * .pi / 180
+        let rho = max(0.05 * R, R - s * sin(a)), y = h + s * cos(a)
+        return (rho, t < 0 ? -y : y)
+    }
+
+    /// The arc length whose surface point is seen at `elevation` (rad) from the eyes (monotonic: bisection).
+    public static func arc(forElevation e: Double, radius R: Double) -> Double {
+        var lo = -3 * R, hi = 3 * R
+        for _ in 0..<60 {
+            let mid = (lo + hi) / 2
+            let p = profile(mid, radius: R)
+            if atan2(p.y, p.rho) < e { lo = mid } else { hi = mid }
+        }
+        return (lo + hi) / 2
+    }
+
+    /// A world point on the surface at azimuth `theta` (rad, + right) and arc length `t`.
+    public static func point(theta: Double, t: Double, radius R: Double) -> SIMD3<Double> {
+        let p = profile(t, radius: R)
+        return SIMD3(p.rho * sin(theta), p.y, -p.rho * cos(theta))
     }
 }
