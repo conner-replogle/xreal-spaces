@@ -219,6 +219,8 @@ final class GlassesNetLog: @unchecked Sendable {
     private var file: FileHandle?
     /// (held, status line) for every compositor status line.
     var onStatus: ((Bool, String) -> Void)?
+    /// The picture as the compositor places it: quad width, height and distance (m), and its own fov factor.
+    var onQuad: ((_ width: Double, _ height: Double, _ distance: Double, _ fov: Double) -> Void)?
     private(set) var lines = 0
 
     func start(path: String) -> Bool {
@@ -259,6 +261,7 @@ final class GlassesNetLog: @unchecked Sendable {
     }
 
     private static let status = try! NSRegularExpression(pattern: #"space:\d+ scene:(\d+) plane:\d+ percep:(\d+) .*?duty:([\d.]+)"#)
+    private static let quad = try! NSRegularExpression(pattern: #"quad:([\d.]+)x([\d.]+)\(([-\d.]+),([-\d.]+),([-\d.]+)\)(?: fov:\(([\d.]+))?"#)
     private static let shown = try! NSRegularExpression(pattern: #"scene_mode changed|perception_type|Switch perception|SetPoseGuid|Warp error|invalid scene|unsupported|unexpected metadata|metadata_internal"#, options: .caseInsensitive)
 
     private func read(_ c: Int32) {
@@ -290,6 +293,13 @@ final class GlassesNetLog: @unchecked Sendable {
             let held = line[scene] == "1" && line[percep] == "100"
             let worn = (Double(line[duty]) ?? 1) > 0
             if worn { onStatus?(held, String(line.suffix(200))) }
+            if worn, held, let q = Self.quad.firstMatch(in: line, range: r),
+               let w = Range(q.range(at: 1), in: line).flatMap({ Double(line[$0]) }),
+               let h = Range(q.range(at: 2), in: line).flatMap({ Double(line[$0]) }),
+               let z = Range(q.range(at: 5), in: line).flatMap({ Double(line[$0]) }) {
+                let fov = Range(q.range(at: 6), in: line).flatMap { Double(line[$0]) } ?? 1
+                onQuad?(w, h, abs(z), fov)
+            }
         }
     }
 }

@@ -185,7 +185,9 @@ public struct OrientationESKF: Sendable {
             stillDelayTime -= old.dt
             // z = gyro, h = b  →  residual = gyro − b, H = [0 I].
             let r = old.gyro - bias
-            update(residual: [r.x, r.y, r.z], H: Self.stillH, noise: pow(config.stillNoise, 2))
+            // Bias only: through the attitude–bias covariance a rest would otherwise also turn the view in
+            // one step (by up to the drift since the last rest): a visible jump. The drift already shown stays.
+            update(residual: [r.x, r.y, r.z], H: Self.stillH, noise: pow(config.stillNoise, 2), attitudeLocked: true)
             stillUpdateTime += old.dt
             if stillUpdateTime >= 0.5 { biasMeasured = true }
             if let t = old.temp, config.temperatureCompensation { recordTemperaturePoint(t, rawGyro: old.gyro) }
@@ -220,7 +222,8 @@ public struct OrientationESKF: Sendable {
     }()
 
     /// Kalman update with a 3-row measurement (H is 3×6 row-major), isotropic noise.
-    private mutating func update(residual r: [Double], H: [Double], noise: Double, maxAttitudeStep: Double = .infinity) {
+    private mutating func update(residual r: [Double], H: [Double], noise: Double, maxAttitudeStep: Double = .infinity,
+                                 attitudeLocked: Bool = false) {
         // S = H P Hᵀ + R (3×3), K = P Hᵀ S⁻¹ (6×3).
         var PHt = [Double](repeating: 0, count: 18)               // 6×3
         for i in 0..<6 { for j in 0..<3 { var s = 0.0; for k in 0..<6 { s += P[i * 6 + k] * H[j * 6 + k] }; PHt[i * 3 + j] = s } }
@@ -229,6 +232,8 @@ public struct OrientationESKF: Sendable {
         let Si = S.inverse
         var K = [Double](repeating: 0, count: 18)                 // 6×3
         for i in 0..<6 { for j in 0..<3 { var s = 0.0; for k in 0..<3 { s += PHt[i * 3 + k] * Si[j][k] }; K[i * 3 + j] = s } }
+        // Attitude locked: a Schmidt ("consider") update; the attitude keeps its value and its uncertainty.
+        if attitudeLocked { for i in 0..<9 { K[i] = 0 } }
         var dx = [Double](repeating: 0, count: 6)
         for i in 0..<6 { dx[i] = K[i * 3] * r[0] + K[i * 3 + 1] * r[1] + K[i * 3 + 2] * r[2] }
         // Rate-limit the attitude part of the correction (the whole step is scaled to stay consistent).
@@ -242,7 +247,15 @@ public struct OrientationESKF: Sendable {
         for i in 0..<6 { for j in 0..<6 { KH[i * 6 + j] = K[i * 3] * H[j] + K[i * 3 + 1] * H[6 + j] + K[i * 3 + 2] * H[12 + j] } }
         var IKH = KH.map { -$0 }
         for i in 0..<6 { IKH[i * 6 + i] += 1 }
-        P = Self.mul(IKH, P)
+        if attitudeLocked {
+            // Joseph form, valid for a gain that is not the optimal one: P = (I−KH) P (I−KH)ᵀ + K R Kᵀ.
+            P = Self.mul(Self.mul(IKH, P), Self.transpose(IKH))
+            for i in 0..<6 { for j in 0..<6 {
+                P[i * 6 + j] += noise * (K[i * 3] * K[j * 3] + K[i * 3 + 1] * K[j * 3 + 1] + K[i * 3 + 2] * K[j * 3 + 2])
+            } }
+        } else {
+            P = Self.mul(IKH, P)
+        }
         P = Self.symmetrize(P)
         // Inject the error state.
         let dth = SIMD3(dx[0], dx[1], dx[2])

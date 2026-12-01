@@ -587,6 +587,29 @@ import simd
         #expect(simd_distance(f.q.act(SIMD3(0, 0, -1)), SIMD3(-1, 0, 0)) < 0.01)
     }
 
+    /// Worn for a while with a wrong bias (the view drifts), then a rest: the bias is relearned, but the view
+    /// must not jump back by the drift (a visible step in host render).
+    @Test func restDoesNotJumpTheView() {
+        var f = OrientationESKF()
+        let b = SIMD3<Double>(0.0, 0.004, 0.0)                    // 0.23 °/s about up, unknown to the filter
+        f.update(gyro: .zero, accel: up, dt: 0.001)
+        for i in 0..<30_000 {                                     // 30 s worn: tremor, so no rest is detected
+            let t = Double(i) * 0.001
+            let tremor = SIMD3(0.02 * sin(2 * .pi * 8 * t), 0.02 * sin(2 * .pi * 7 * t + 1), 0.015 * sin(2 * .pi * 9 * t + 2))
+            f.update(gyro: b + tremor, accel: up, dt: 0.001)
+        }
+        var maxStep = 0.0, last = f.q
+        for _ in 0..<5_000 {                                      // then 5 s at rest
+            f.update(gyro: b, accel: up, dt: 0.001)
+            let step = 2 * acos(min(1, abs(simd_dot(last.vector, f.q.vector)))) * 180 / .pi
+            maxStep = max(maxStep, step)
+            last = f.q
+        }
+        #expect(f.biasMeasured)
+        #expect(abs(f.bias.y - b.y) < 0.0005, "bias \(f.bias)")
+        #expect(maxStep < 0.002, "the view jumped \(maxStep)° in one sample")
+    }
+
     @Test func learnsAllThreeBiasAxesWhenStill() {
         var f = OrientationESKF()
         let b = SIMD3<Double>(0.004, -0.003, 0.002)            // ~0.2 °/s

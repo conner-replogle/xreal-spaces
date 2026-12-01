@@ -60,6 +60,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var hostHeld: Bool?
     private var hostCalibrationAskedAt = 0.0
     private var hostModeTries = 0
+    /// Record tangent scale (render thread reads it every frame) and the tangents we render with.
+    private let recordScale = RecordScale()
+    private var hostTangents = (HostRender.defaultTanX, HostRender.defaultTanX * 1200 / 1920)
     private static let hostRenderFlag = "hostRenderEngaged"
     private var imuState = "off"
     private var imuStarted = false
@@ -646,6 +649,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         log.onStatus = { [weak self] held, line in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.hostRenderStatus(held: held, line: line) } }
         }
+        log.onQuad = { [weak self] w, h, z, fov in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.hostRenderQuad(width: w, height: h, distance: z, fov: fov) } }
+        }
         let logging = log.start(path: logs.appendingPathComponent("XrealSpaces-glasses-\(stamp).log").path)
         netLog = logging ? log : nil
         if !logging { Log.info("hostrender", "can't listen for the glasses' log (port 51989); status won't be checked") }
@@ -694,6 +700,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
     }
 
+    /// The glasses place our picture as a quad (status line). It must span exactly the angle we render, or
+    /// the picture is magnified about the view centre and screens stretch and shift as you look around. The
+    /// glasses multiply the record's tangents by their own screen-size setting, so the record carries ours
+    /// divided by what they add; checked again on every status line and kept for next time.
+    private func hostRenderQuad(width: Double, height: Double, distance: Double, fov: Double) {
+        guard distance > 0.1 else { return }
+        let (sx, sy) = recordScale.get()
+        let (tx, ty) = hostTangents
+        // What the glasses multiply our record's tangents by, per axis.
+        let fx = width / (2 * distance * tx * sx), fy = height / (2 * distance * ty * sy)
+        let off = max(abs(fx - 1), abs(fy - 1))
+        Log.info("hostrender", String(format: "glasses place the picture %.1f° x %.1f° (we draw %.1f° x %.1f°; their size factor %.2f)",
+                                      2 * atan(width / 2 / distance) * 180 / .pi, 2 * atan(height / 2 / distance) * 180 / .pi,
+                                      2 * atan(tx) * 180 / .pi, 2 * atan(ty) * 180 / .pi, fov))
+        guard off > 0.004, fx > 0.3, fx < 3, fy > 0.3, fy < 3 else { return }
+        recordScale.set(sx / fx, sy / fy)
+        settings.hostRecordScale = [sx / fx, sy / fy]
+        settings.save()
+        Log.info("hostrender", String(format: "record tangents scaled by %.4f x %.4f so the glasses place every pixel at its true angle", sx / fx, sy / fy))
+    }
+
     /// Scene mode 0 and the glasses' log off; the pose stream closed.
     private func leaveHostRender() {
         hostEngageWork?.cancel()
@@ -738,11 +765,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
                 let ty = tx * Double(size.1) / Double(size.0)
                 v.hostTangents = (tx, ty)
                 let counter = FrameCounter()
+                let scale = recordScale
+                if let sv = settings.hostRecordScale, sv.count == 2 { scale.set(sv[0], sv[1]) }
                 v.hostRecord = { [hostLink] q, width in
                     let named = hostLink.isFed
-                    return HostRender.recordRow(named ? HostRender.xyzw(q) : SIMD4(0, 0, 0, 1), tanX: Float(tx), tanY: Float(ty),
+                    let (sx, sy) = scale.get()
+                    return HostRender.recordRow(named ? HostRender.xyzw(q) : SIMD4(0, 0, 0, 1), tanX: Float(tx * sx), tanY: Float(ty * sy),
                                                 poseNs: 0, frame: counter.next(), named: named, width: width)
                 }
+                hostTangents = (tx, ty)
                 v.onRecordCheck = { ok, w, h in
                     Log.info("hostrender", ok ? "frame record check: decodes exactly (\(w)x\(h) drawable)"
                                               : "frame record check FAILED on a \(w)x\(h) drawable: the glasses can't read it")
@@ -1250,4 +1281,12 @@ final class FrameCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var n: UInt64 = 0
     func next() -> UInt64 { lock.withLock { n += 1; return n } }
+}
+
+/// Scale of the record's tangents (main thread writes, render thread reads).
+final class RecordScale: @unchecked Sendable {
+    private let lock = NSLock()
+    private var x = 1.0, y = 1.0
+    func get() -> (Double, Double) { lock.withLock { (x, y) } }
+    func set(_ x: Double, _ y: Double) { lock.withLock { self.x = x; self.y = y } }
 }
