@@ -136,7 +136,7 @@ final class SpacePointer {
         let where_: String = { if case .content(let id, _) = space.hover { return item(id).map { $0.window?.appName ?? "\($0.source)" } ?? "?" }; return "\(space.hover)" }()
         Log.info("pointer", String(format: "1 s: %d moves (%.0f pt), sent %d, came back %d; at yaw %.1f° pitch %.1f° over %@",
                                    stats.moves, stats.dist, stats.sent, stats.back, dir.yaw, dir.pitch, where_))
-        if stats.sent >= 10, stats.back == 0 {
+        if stats.sent >= 10, stats.back * 2 < stats.sent {
             Log.info("pointer", "FAIL-SAFE: events sent on to macOS aren't arriving; the pointer is the Mac's again")
             failedSafe = true
             disengage()
@@ -278,20 +278,47 @@ final class SpacePointer {
 
     // MARK: Sending to macOS
 
-    /// The event, moved to `p` and tagged, sent on as if from the mouse (the Mac pointer goes there).
+    /// The same input made afresh at `p` and tagged, sent on as if from the mouse (the Mac pointer goes
+    /// there). Copies of the incoming event don't get through, so every field that matters is set here.
     private func send(_ e: CGEvent, at p: CGPoint) {
-        guard let c = e.copy() else { return }
-        c.location = p
-        c.setIntegerValueField(.eventSourceUserData, value: Self.tag)
-        c.post(tap: .cghidEventTap)
-        stats.sent += 1
+        guard let type = CGEventType(rawValue: UInt32(e.type.rawValue)) else { return }
+        let c: CGEvent?
+        if type == .scrollWheel {
+            c = CGEvent(scrollWheelEvent2Source: nil, units: e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 ? .pixel : .line,
+                        wheelCount: 2,
+                        wheel1: Int32(truncatingIfNeeded: e.getIntegerValueField(e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 ? .scrollWheelEventPointDeltaAxis1 : .scrollWheelEventDeltaAxis1)),
+                        wheel2: Int32(truncatingIfNeeded: e.getIntegerValueField(e.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 ? .scrollWheelEventPointDeltaAxis2 : .scrollWheelEventDeltaAxis2)),
+                        wheel3: 0)
+            c?.location = p
+            for f: CGEventField in [.scrollWheelEventScrollPhase, .scrollWheelEventMomentumPhase, .scrollWheelEventIsContinuous] {
+                c?.setIntegerValueField(f, value: e.getIntegerValueField(f))
+            }
+        } else {
+            let button = CGMouseButton(rawValue: UInt32(e.getIntegerValueField(.mouseEventButtonNumber))) ?? .left
+            c = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button)
+            for f: CGEventField in [.mouseEventDeltaX, .mouseEventDeltaY, .mouseEventClickState, .mouseEventButtonNumber] {
+                c?.setIntegerValueField(f, value: e.getIntegerValueField(f))
+            }
+            c?.setDoubleValueField(.mouseEventPressure, value: e.getDoubleValueField(.mouseEventPressure))
+        }
+        guard let c else { return }
+        c.flags = e.flags
+        deliver(c, at: p)
     }
 
     private func post(_ type: CGEventType, at p: CGPoint, clicks: Int64) {
         guard let c = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left) else { return }
         if clicks > 0 { c.setIntegerValueField(.mouseEventClickState, value: clicks) }
+        deliver(c, at: p)
+    }
+
+    /// Puts the Mac pointer at `p` (no event) and sends the event to the session (after the hardware stream,
+    /// so macOS doesn't merge it with the real mouse's movement).
+    private func deliver(_ c: CGEvent, at p: CGPoint) {
+        CGWarpMouseCursorPosition(p)
+        CGAssociateMouseAndMouseCursorPosition(1)           // no input pause after the warp
         c.setIntegerValueField(.eventSourceUserData, value: Self.tag)
-        c.post(tap: .cghidEventTap)
+        c.post(tap: .cgSessionEventTap)
         stats.sent += 1
     }
 
