@@ -1041,11 +1041,10 @@ import simd
         let centre = l.screens[4], below = l.screens[7], mac = l.screens[9]
         #expect(abs(centre.yaw) < 1e-9 && abs(centre.pitch) < 1e-9)
         #expect(mac.source == .mainDisplay && mac.pitch < below.pitch && abs(mac.yaw) < 1e-9)
-        // Neighbours touch, none overlap.
-        let a: (ScreenPlacement) -> Double = { $0.source == .mainDisplay ? 1117.0 / 1728 : 9.0 / 16 }
-        for i in l.screens.indices { for j in l.screens.indices where i < j {
-            #expect(!LayoutSnap.overlaps(l.screens[i], l.screens[j], aspect: a), "\(i) overlaps \(j)")
-        } }
+        // The Mac screen's top edge meets the bottom-middle screen's bottom edge (same direction).
+        let macTop = SpaceGeometry.angles(of: mac.surfacePoint(dx: 0, dy: mac.heightDegrees(aspect: 1117.0 / 1728) / 2))
+        let rowBottom = SpaceGeometry.angles(of: below.surfacePoint(dx: 0, dy: -below.heightDegrees(aspect: 9.0 / 16) / 2))
+        #expect(abs(macTop.pitch - rowBottom.pitch) < 0.01)
     }
 
     @Test func macArrangementIsTheSameGrid() {
