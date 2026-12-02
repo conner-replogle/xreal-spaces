@@ -25,6 +25,9 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
     private var metalLink: CAMetalDisplayLink?
     private var renderThread: Thread?
     private var renderRunning = false
+    nonisolated(unsafe) private var renderGeneration = 0
+    /// When the display link last asked for a frame (a watchdog restarts it if it goes quiet).
+    nonisolated(unsafe) private(set) var lastFrameTime = CACurrentMediaTime()
     private let inflight = DispatchSemaphore(value: 2)
 
     // Shared with the render thread.
@@ -157,9 +160,12 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         metalLink = link
         renderRunning = true
+        renderGeneration += 1
+        let gen = renderGeneration
+        lastFrameTime = CACurrentMediaTime()
         let t = Thread { [weak self] in
             link.add(to: .current, forMode: .default)
-            while self?.renderRunning == true {
+            while self?.renderRunning == true, self?.renderGeneration == gen {
                 _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
             }
             link.invalidate()
@@ -177,6 +183,12 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
         let scale = window?.backingScaleFactor ?? 1
         metalLayer.contentsScale = scale
         metalLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+    }
+
+    /// A fresh display link (macOS sometimes stops asking for frames, e.g. around Space switches).
+    func restartRendering() {
+        metalLink?.isPaused = true
+        startRenderThread()                                  // the old thread sees a new generation and ends
     }
 
     func stop() {
@@ -210,6 +222,7 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
 
     // MARK: Rendering
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        lastFrameTime = CACurrentMediaTime()
         render(drawable: update.drawable, targetTime: update.targetPresentationTimestamp)
     }
 

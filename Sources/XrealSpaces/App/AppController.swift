@@ -1162,7 +1162,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     /// Screens you aren't looking at update 10 times a second instead of 60 (ScreenCaptureKit only sends a
     /// frame when something changed, so empty screens cost nothing either way).
+    /// The glasses view stopped getting frames (seen after a window left full screen): bring the window
+    /// back to the front and restart its display link.
+    private func checkRendering() {
+        guard let w = glassesWindow, let v = w.contentView as? SpaceView ?? w.contentView?.subviews.compactMap({ $0 as? SpaceView }).first else { return }
+        let quiet = CACurrentMediaTime() - v.lastFrameTime
+        guard quiet > 1 else { return }
+        Log.info("render", String(format: "no frames for %.1f s (window visible: %@, on screen: %@); restarting the display link",
+                                  quiet, w.occlusionState.contains(.visible) ? "yes" : "no", w.isOnActiveSpace ? "yes" : "no"))
+        w.orderFrontRegardless()
+        v.restartRendering()
+    }
+
     private func updateCaptureRates() {
+        checkRendering()
         let f = tracker.pose(at: CACurrentMediaTime()).pose.orientation.act(SIMD3(0, 0, -1))
         let gaze = SpaceGeometry.angles(of: f)
         let full = settings.refreshRate
