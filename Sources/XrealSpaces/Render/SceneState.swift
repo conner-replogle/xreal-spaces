@@ -39,6 +39,8 @@ struct SceneState {
     var chrome: [SceneChrome] = []
     var panels: [ScenePanel] = []
     var pointerDot: SceneChrome?
+    /// The Mac pointer, drawn by us on the item it is over (captures leave it out).
+    var macPointer: ScenePanel?
     var showHandles = false
     var hover: SpaceHit = .none
     var dragging = false

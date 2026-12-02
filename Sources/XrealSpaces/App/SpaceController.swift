@@ -127,9 +127,24 @@ final class SpaceController {
 
     // MARK: Arrange layer
 
+    /// The space takes the pointer (glasses on): items show their bar and handles when the pointer is near.
     func beginArranging(gaze: (yaw: Double, pitch: Double)) {
         arranging = true
+        publish()
+    }
+
+    /// The toolbar (Add Window, Add Screen, Template, Recenter), opened below where you look.
+    private(set) var toolbarOpen = false
+    func toggleToolbar(gaze: (yaw: Double, pitch: Double)) {
+        if toolbarOpen { closeToolbar(); return }
+        toolbarOpen = true
         ui?.open(gaze: gaze)
+        publish()
+    }
+    func closeToolbar() {
+        toolbarOpen = false
+        ui?.close()
+        uiHover = nil
         publish()
     }
 
@@ -142,6 +157,7 @@ final class SpaceController {
         if carrying { drop() }
         if drag != nil { pointerUp() }
         arranging = false
+        toolbarOpen = false
         ui?.close()
         uiHover = nil
         cursor = nil
@@ -182,7 +198,7 @@ final class SpaceController {
         var boxes = layout.screens.filter { $0.id != drag?.screen }.map { s in
             (yaw: s.yaw, pitch: s.pitch, hw: LayoutSnap.halfYaw(s), hh: s.heightDegrees(aspect: aspect(s)) / 2)
         }
-        if arranging, let ui { boxes += ui.areas.map { (yaw: $0.yaw, pitch: $0.pitch, hw: $0.hw, hh: $0.hh) } }
+        if toolbarOpen, let ui { boxes += ui.areas.map { (yaw: $0.yaw, pitch: $0.pitch, hw: $0.hw, hh: $0.hh) } }
         guard !boxes.isEmpty else { return nil }
         return (boxes.map { $0.yaw - $0.hw }.min()! - margin, boxes.map { $0.yaw + $0.hw }.max()! + margin,
                 max(-85, boxes.map { $0.pitch - $0.hh }.min()! - margin), min(85, boxes.map { $0.pitch + $0.hh }.max()! + margin))
@@ -261,7 +277,7 @@ final class SpaceController {
             }
             return hover
         }
-        if arranging, let e = ui?.hit(ray) {
+        if toolbarOpen, let e = ui?.hit(ray) {
             uiHover = e
             ui?.setHover(e)
             hover = .none
@@ -293,15 +309,13 @@ final class SpaceController {
 
     /// Press: starts a move/resize drag if over a handle. Returns true if the press was used.
     func pointerDown() -> Bool {
-        if arranging, let e = uiHover { ui?.press(e); publish(); return true }
+        if toolbarOpen, let e = uiHover { ui?.press(e); publish(); return true }
         if arranging, case .close(let id) = hover, let s = layout.screens.first(where: { $0.id == id }) {
             hover = .none
             onCloseItem?(s)
             return true
         }
-        // In the arrange layer the whole item is a handle.
-        var hit = hover
-        if arranging, case .content(let id, _) = hover { hit = .moveHandle(screen: id) }
+        let hit = hover
         guard let c = cursor, let d = ScreenDrag(hit: hit, screens: layout.screens, cursorYaw: c.yaw, cursorPitch: c.pitch) else { return false }
         drag = d
         landing = nil
@@ -401,15 +415,34 @@ final class SpaceController {
 
     // MARK: Snapshot
 
+    /// The Mac pointer to draw (set by the app as the mouse moves; nil while arranging or off the items).
+    var macPointer: ScenePanel? { didSet { publish() } }
+
+    /// Rebuilds the render snapshot once per run-loop turn however many changes came in (mouse events
+    /// arrive far faster than frames).
+    private var publishQueued = false
     private func publish() {
+        guard !publishQueued else { return }
+        publishQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.publishQueued = false
+            self.publishNow()
+        }
+    }
+
+    private func publishNow() {
         var s = SceneState()
+        var overContent = false
+        if case .content = hover, drag == nil { overContent = true }
+        if overContent { s.macPointer = macPointer }
         s.screens = layout.screens.map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0), alpha: fade, aspect: aspect($0)) }
         s.showHandles = alwaysShowHandles || cursor != nil || drag != nil
         s.hover = hover
         s.dragging = drag != nil
         s.cursor = cursor
         if arranging || alwaysShowHandles { buildChrome(into: &s) }
-        if arranging, let c = cursor {
+        if arranging, let c = cursor, !(overContent && macPointer != nil) {
             // A white dot with a dark ring: visible over light and dark content.
             let ring = ScreenPlacement(source: .mainDisplay, yaw: c.yaw, pitch: c.pitch, distance: 1.0, widthDegrees: 1.5, curvature: 0)
             s.chrome.append(SceneChrome(placement: ring, aspect: 1, shape: .fill(radius: 0.5), color: SIMD4(0.05, 0.05, 0.07, 0.75)))
@@ -441,7 +474,15 @@ final class SpaceController {
                                             color: SIMD4(0.8, 0.88, 1, lit ? 0.9 : 0.35)))
             }
         }
-        for item in layout.screens {
+        // The bar, × and corners only on the item the pointer is at (or that is being moved).
+        let near: UUID? = drag?.screen ?? {
+            switch hover {
+            case .content(let id, _), .moveHandle(let id), .close(let id): return id
+            case .resizeHandle(let id, _, _): return id
+            default: return nil
+            }
+        }()
+        for item in layout.screens where item.id == near || alwaysShowHandles {
             let a = aspect(item)
             let halfW = item.widthDegrees / 2, halfH = item.heightDegrees(aspect: a) / 2
             let dragged = drag?.screen == item.id
@@ -473,7 +514,7 @@ final class SpaceController {
                                             color: SIMD4(1, 1, 1, hot || resizing ? 0.95 : 0.45)))
             }
         }
-        if arranging, let ui { s.panels += ui.panels() }
+        if toolbarOpen, let ui { s.panels += ui.panels() }
     }
 
     /// Thread-safe: the scene for the render thread, with per-view extras applied.

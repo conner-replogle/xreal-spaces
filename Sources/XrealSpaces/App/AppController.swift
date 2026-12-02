@@ -26,7 +26,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         p.displayFor = { [weak self] src in self?.displayID(for: src) }
         p.onTearOut = { [weak self] w in self?.addWindowItem(w) }
         p.shownRect = { [weak self] s in self?.shownRect(for: s) }
-        p.onEnterItem = { [weak self] s, at in self?.enterItem(s, at: at) }
+        // Focus follows clicks (sent on to the window), not the pointer passing over.
+        p.onMacPointer = { [weak self] hit in self?.drawMacPointer(hit) }
         p.glassesDisplay = { [weak self] in self?.glassesTarget() }
         p.glassesWindow = { [weak self] in self?.glassesWindow }
         p.setGuardEnabled = { [weak self] on in self?.cursorGuard.paused = !on }
@@ -171,6 +172,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         // Debug while wearing the glasses: ⌃⌥P frame prediction on/off, ⌃⌥T raw gyro on/off, ⌃⌥M mark "I see it now".
         debugKeys = [
+            // ⌃⌥A: the toolbar (Add Window, Add Screen, Template, Recenter), below where you look.
+            HotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.space.toggleToolbar(gaze: self.spacePointer.gaze())
+                }
+            },
             HotKey(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
                 MainActor.assumeIsolated { self?.toggleFramePrediction() }
             },
@@ -1050,24 +1058,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     /// Look-to-focus: move the pointer to the item you are looking at (its last spot there) and focus it.
     private func focusScreen(_ s: ScreenPlacement) {
-        guard let b = shownRect(for: s) else { return }
-        let mouse = CGEvent(source: nil)?.location ?? .zero
-        let current = space.layout.screens.first { shownRect(for: $0)?.contains(mouse) == true && spacePointer.lastItemID == $0.id }
-        if current?.id == s.id { return }                     // already there
-        if let c = current { lastPointer[c.id] = mouse }      // where it was on the item it leaves
-        var target = lastPointer[s.id] ?? CGPoint(x: b.midX, y: b.midY)
-        if !b.contains(target) { target = CGPoint(x: b.midX, y: b.midY) }
-        CGWarpMouseCursorPosition(target)
-        CGAssociateMouseAndMouseCursorPosition(1)
-        enterItem(s, at: target)
-        spacePointer.noteOn(s.id, at: target)
-        Log.info("space", "look-to-focus → \(s.window?.appName ?? "\(s.source)")")
+        spacePointer.focus(s)                                // the pointer goes back to its spot on that item
     }
+
     private var lastPointer: [UUID: CGPoint] = [:]
 
     /// The pointer arrived on an item: its window comes to the front (and gets the keyboard).
     private func enterItem(_ s: ScreenPlacement, at p: CGPoint) {
         if s.source == .window { windowPlacer.raise(item: s.id) } else { WindowFocus.focusWindow(at: p) }
+    }
+
+    private lazy var pointerImage = PointerImage(device: device)
+
+    /// The Mac pointer drawn in the space at the spot it is on its item, the size it has there.
+    private func drawMacPointer(_ hit: (ScreenPlacement, CGRect, CGPoint)?) {
+        guard let (s, b, loc) = hit, b.width > 0, b.height > 0 else { if space.macPointer != nil { space.macPointer = nil }; return }
+        pointerImage.refresh()
+        guard let tex = pointerImage.texture else { return }
+        let size = pointerImage.size, hot = pointerImage.hotSpot
+        let u = (loc.x - b.minX) / b.width, v = (loc.y - b.minY) / b.height
+        let cu = Double(u + (size.width / 2 - hot.x) / b.width), cv = Double(v + (size.height / 2 - hot.y) / b.height)
+        let d = spacePointer.direction(on: s, u: cu, v: cv)
+        let width = Double(size.width / b.width) * s.widthDegrees
+        space.macPointer = ScenePanel(placement: ScreenPlacement(source: .mainDisplay, yaw: d.yaw, pitch: d.pitch, distance: s.distance * 0.995,
+                                                                 widthDegrees: width, curvature: 0),
+                                      aspect: Double(size.height / size.width), texture: tex, radius: 0)
     }
 
     /// The part of the Mac's screens an item shows (global points): its display, or its window on the desk.

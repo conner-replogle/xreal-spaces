@@ -67,14 +67,15 @@ final class WindowPlacer {
         NSRunningApplication(processIdentifier: pin.pid)?.activate()
     }
 
-    /// Keeps every placed window on the desk at its size; finds windows again after a relaunch.
+    /// Keeps every placed window on the desk at its size, side by side (never overlapping, so input sent to a
+    /// point reaches the right window); finds windows again after a relaunch.
     func sync() {
         guard let area = deskArea(), area.width > 0 else { return }
-        for entry in items() {
+        let entries = items().sorted { $0.item.uuidString < $1.item.uuidString }
+        let spots = Self.tile(entries.map { CGSize(width: min($0.size.width, area.width), height: min($0.size.height, area.height)) }, in: area)
+        for (entry, want) in zip(entries, spots) {
             if pins[entry.item] == nil, let found = Self.find(entry.binding) { pins[entry.item] = found }
             guard let pin = pins[entry.item] else { continue }
-            let want = CGRect(x: area.minX, y: area.minY,
-                              width: min(entry.size.width, area.width), height: min(entry.size.height, area.height))
             guard let now = Self.frame(of: pin.window) else { pins[entry.item] = nil; continue }   // window gone
             if abs(now.minX - want.minX) > 2 || abs(now.minY - want.minY) > 2 || abs(now.width - want.width) > 2 || abs(now.height - want.height) > 2 {
                 Self.setFrame(pin.window, want)
@@ -98,6 +99,24 @@ final class WindowPlacer {
     }
 
     // MARK: Geometry
+
+    /// Rows left to right, top to bottom, `gap` apart. What doesn't fit goes on top of the last spot (logged).
+    static func tile(_ sizes: [CGSize], in area: CGRect, gap: CGFloat = 16) -> [CGRect] {
+        var out: [CGRect] = []
+        var x = area.minX, y = area.minY, rowH: CGFloat = 0
+        for size in sizes {
+            if x > area.minX, x + size.width > area.maxX { x = area.minX; y += rowH + gap; rowH = 0 }
+            if y + size.height > area.maxY {
+                Log.info("windows", "the desk is full; a window overlaps another")
+                out.append(CGRect(origin: CGPoint(x: area.minX, y: area.minY), size: size))
+                continue
+            }
+            out.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            x += size.width + gap
+            rowH = max(rowH, size.height)
+        }
+        return out
+    }
 
     /// A display's area below its own menu bar (global points); macOS keeps windows below it.
     static func contentRect(display: CGDirectDisplayID) -> CGRect {

@@ -363,6 +363,14 @@ final class SpaceView: NSView, CAMetalDisplayLinkDelegate {
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: b.1)
             }
             if let dot = scene.pointerDot { drawChrome(dot, enc: enc, mvp: anchored) }
+            if let p = scene.macPointer, let b = quad(p.placement, aspect: p.aspect) {
+                var u = Uniforms(mvp: anchored, tint: SIMD4(1, 1, 1, 1), radius: 0, aspect: Float(p.aspect), hasTexture: 1, pad: 1)
+                enc.setVertexBuffer(b.0, offset: 0, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 1)
+                enc.setFragmentTexture(p.texture, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: b.1)
+            }
         }
         enc.endEncoding()
         // Host render: the pose this frame was drawn from, as the record over the top two rows.

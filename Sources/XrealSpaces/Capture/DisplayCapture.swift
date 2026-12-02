@@ -77,7 +77,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.queueDepth = 3
-        cfg.showsCursor = true
+        cfg.showsCursor = false          // the pointer is drawn by us (PointerImage)
         cfg.capturesAudio = false
 
         // Leave out our own windows (the Virtual Glasses viewer, the glasses view) — otherwise capturing the
@@ -112,7 +112,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.queueDepth = 3
-        cfg.showsCursor = true
+        cfg.showsCursor = false          // the pointer is drawn by us (PointerImage)
         cfg.capturesAudio = false
         cfg.ignoreShadowsSingleWindow = true
         let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scWindow), configuration: cfg, delegate: self)
