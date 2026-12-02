@@ -1034,26 +1034,27 @@ import simd
 }
 
 @Suite struct NineGridTests {
-    @Test func nineScreensAndTheMacBelow() {
+    @Test func theMacInTheMiddleAndEightAround() {
         let l = NineGrid.layout(macSize: CGSize(width: 1728, height: 1117))
-        #expect(l.virtualCount == 9)
-        #expect(l.screens.count == 10)
-        let centre = l.screens[4], below = l.screens[7], mac = l.screens[9]
-        #expect(abs(centre.yaw) < 1e-9 && abs(centre.pitch) < 1e-9)
-        #expect(mac.source == .mainDisplay && mac.pitch < below.pitch && abs(mac.yaw) < 1e-9)
-        // The Mac screen's top edge meets the bottom-middle screen's bottom edge (same direction).
-        let macTop = SpaceGeometry.angles(of: mac.surfacePoint(dx: 0, dy: mac.heightDegrees(aspect: 1117.0 / 1728) / 2))
-        let rowBottom = SpaceGeometry.angles(of: below.surfacePoint(dx: 0, dy: -below.heightDegrees(aspect: 9.0 / 16) / 2))
-        #expect(abs(macTop.pitch - rowBottom.pitch) < 0.01)
+        #expect(l.virtualCount == 8)
+        #expect(l.screens.count == 9)
+        #expect(l.screens[4].source == .mainDisplay && abs(l.screens[4].yaw) < 1e-9 && abs(l.screens[4].pitch) < 1e-9)
+        #expect(l.screens.filter { $0.source != .mainDisplay }.allSatisfy { $0.resolution == VirtualResolution(width: 1728, height: 1118, hiDPI: false) })
+        // Right and upper neighbours share the Mac screen's edges.
+        let a = 1117.0 / 1728
+        let m = l.screens[4], right = l.screens[5], up = l.screens[1]
+        let h = m.widthDegrees / 2, v = m.heightDegrees(aspect: a) / 2
+        #expect(simd_distance(m.surfacePoint(dx: h, dy: 0), right.surfacePoint(dx: -h, dy: 0)) < 1e-3)
+        #expect(simd_distance(m.surfacePoint(dx: 0, dy: v), up.surfacePoint(dx: 0, dy: -v)) < 1e-3)
     }
 
     @Test func macArrangementIsTheSameGrid() {
-        let main = CGRect(x: 0, y: 0, width: 1728, height: 1117), cell = CGSize(width: 1920, height: 1080)
+        let main = CGRect(x: 0, y: 0, width: 1728, height: 1117), cell = CGSize(width: 1728, height: 1118)
         let o = GridArrangement.origins(main: main, cell: cell, glasses: CGSize(width: 1920, height: 1200))
-        // Bottom-middle sits on the Mac's top edge, centred; rows and columns touch exactly.
-        #expect(o.cells[7] == CGPoint(x: 864 - 960, y: -1080))
-        #expect(o.cells[4] == CGPoint(x: -96, y: -2160))
-        #expect(o.cells[3].x + 1920 == o.cells[4].x && o.cells[1].y + 1080 == o.cells[4].y)
-        #expect(o.glasses == CGPoint(x: 0, y: 1117))
+        #expect(o.cells[4] == .zero)
+        #expect(o.cells[3] == CGPoint(x: -1728, y: 0) && o.cells[5] == CGPoint(x: 1728, y: 0))
+        #expect(o.cells[1] == CGPoint(x: 0, y: -1118) && o.cells[7] == CGPoint(x: 0, y: 1117))
+        #expect(o.cells[0] == CGPoint(x: -1728, y: -1118) && o.cells[8] == CGPoint(x: 1728, y: 1117))
+        #expect(o.glasses == CGPoint(x: 0, y: 1117 + 1118))
     }
 }

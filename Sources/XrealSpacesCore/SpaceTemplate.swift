@@ -125,41 +125,54 @@ public enum Template {
     }
 }
 
-/// The fixed space: nine identical screens in a 3×3 grid around straight ahead, with the Mac's own screen
-/// below the bottom-middle one (where the laptop is). The Mac's display arrangement is the same grid
-/// (`GridArrangement`), so the ordinary Mac pointer crosses from screen to screen exactly as they sit in
-/// the space. Windows are moved onto a screen; screens never move.
+/// The fixed space: the Mac's own screen straight ahead with eight screens of the same size around it, a
+/// 3×3 grid. The Mac's display arrangement is the same grid (`GridArrangement`), so the ordinary Mac pointer
+/// crosses from screen to screen exactly as they sit in the space, and new windows, the Dock and the menu
+/// bar are in front of you. Windows are moved onto a screen; screens never move.
 public enum NineGrid {
-    public static let cell = VirtualResolution(width: 1920, height: 1080, hiDPI: false)   // 1:1 with what the glasses can show
     public static let name = "3×3 Screens"
+    /// Width (degrees) of each screen.
+    public static let cellDegrees = 36.0
 
-    /// Screens 0…8 row by row from the top left (4 = straight ahead), then the Mac screen (`macSize` in points).
+    /// The surrounding screens' size: the Mac screen's size in points (even, as display modes need).
+    public static func cell(macSize: CGSize) -> VirtualResolution {
+        VirtualResolution(width: Int(macSize.width) / 2 * 2, height: (Int(macSize.height) + 1) / 2 * 2, hiDPI: false)
+    }
+
+    /// Which grid position (0…8, row by row from the top left) shows what: 4 is the Mac screen, the others
+    /// virtual screens 0…7 in order.
+    public static func source(at position: Int) -> ScreenSource {
+        position == 4 ? .mainDisplay : .virtual(position < 4 ? position : position - 1)
+    }
+
     public static func layout(macSize: CGSize, distance: Double = 1.5) -> SpaceLayoutPreset {
-        let t = SpaceTemplate.grid3x3
-        var screens = (0..<9).map { i in
-            t.place(ScreenPlacement(source: .virtual(i), distance: distance, resolution: cell), inSlot: i, aspect: cell.aspect)
+        let res = cell(macSize: macSize)
+        let aspect = macSize.width > 0 ? Double(macSize.height / macSize.width) : res.aspect
+        let stepX = cellDegrees, stepY = Template.flatHeight(cellDegrees, aspect: aspect)
+        let screens = (0..<9).map { i -> ScreenPlacement in
+            let r = i / 3, c = i % 3
+            let src = source(at: i)
+            return ScreenPlacement(source: src, yaw: Double(c - 1) * stepX, pitch: Double(1 - r) * stepY, distance: distance,
+                                   widthDegrees: cellDegrees, curvature: 0, resolution: src == .mainDisplay ? nil : res)
         }
-        // The Mac screen: as wide as its points are next to a 1920-point screen, under the middle column.
-        let slot = t.slots[7]
-        let macAspect = macSize.width > 0 ? Double(macSize.height / macSize.width) : 10.0 / 16
-        let width = 2 * atan(tan(slot.widthDegrees / 2 * .pi / 180) * Double(macSize.width) / Double(cell.width)) * 180 / .pi
-        var mac = ScreenPlacement(source: .mainDisplay, distance: distance, widthDegrees: width, curvature: 0)
-        mac.pitch = slot.pitch - slot.heightDegrees / 2 - Template.flatHeight(width, aspect: macAspect) / 2
-        screens.append(mac)
         return SpaceLayoutPreset(name: name, screens: screens)
     }
 }
 
-/// The Mac's display arrangement for `NineGrid`: nine equal displays touching in a 3×3 grid, the Mac's own
-/// display (the origin) centred under the bottom-middle one, and the glasses' own display parked under the
-/// Mac's (the cursor guard keeps the pointer off it).
+/// The Mac's display arrangement for `NineGrid`: the Mac's display (the origin) in the middle, eight
+/// displays of its size touching it and each other in a 3×3 grid, and the glasses' own display parked below
+/// the bottom row (the cursor guard keeps the pointer off it).
 public enum GridArrangement {
-    /// Top-left origins (global points, y down) for the nine cells (row by row) and the glasses' display.
+    /// Top-left origins (global points, y down) for grid positions 0…8 (4 = the Mac's) and the glasses' display.
     public static func origins(main: CGRect, cell: CGSize, glasses: CGSize?) -> (cells: [CGPoint], glasses: CGPoint?) {
-        let left = (main.midX - cell.width / 2 - cell.width).rounded()
-        let top = main.minY - 3 * cell.height
         var cells: [CGPoint] = []
-        for r in 0..<3 { for c in 0..<3 { cells.append(CGPoint(x: left + CGFloat(c) * cell.width, y: top + CGFloat(r) * cell.height)) } }
-        return (cells, glasses.map { _ in CGPoint(x: main.minX, y: main.maxY) })
+        for r in 0..<3 {
+            for c in 0..<3 {
+                let x = c == 0 ? main.minX - cell.width : (c == 1 ? main.minX : main.maxX)
+                let y = r == 0 ? main.minY - cell.height : (r == 1 ? main.minY : main.maxY)
+                cells.append(CGPoint(x: x, y: y))
+            }
+        }
+        return (cells, glasses.map { _ in CGPoint(x: main.minX, y: main.maxY + cell.height) })
     }
 }

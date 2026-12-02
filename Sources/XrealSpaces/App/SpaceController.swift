@@ -415,6 +415,9 @@ final class SpaceController {
 
     // MARK: Snapshot
 
+    /// Virtual screens with windows on them (nil = show all): only these are drawn.
+    var occupiedVirtual: Set<Int>? { didSet { if occupiedVirtual != oldValue { publish() } } }
+
     /// The Mac pointer to draw (set by the app as the mouse moves; nil while arranging or off the items).
     var macPointer: ScenePanel? { didSet { publish() } }
 
@@ -436,7 +439,10 @@ final class SpaceController {
         var overContent = false
         if case .content = hover, drag == nil { overContent = true }
         if overContent { s.macPointer = macPointer }
-        s.screens = layout.screens.map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0), alpha: fade, aspect: aspect($0)) }
+        s.screens = layout.screens.filter { item in
+            if case .virtual(let i) = item.source, let shown = occupiedVirtual { return shown.contains(i) }
+            return true
+        }.map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0), alpha: fade, aspect: aspect($0)) }
         s.showHandles = alwaysShowHandles || cursor != nil || drag != nil
         s.hover = hover
         s.dragging = drag != nil

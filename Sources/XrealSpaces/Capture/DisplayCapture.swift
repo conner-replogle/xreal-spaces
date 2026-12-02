@@ -1,3 +1,4 @@
+import AppKit
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -26,8 +27,16 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var started = false
     private(set) var failed = false
 
-    init(displayID: CGDirectDisplayID, device: MTLDevice, item: UUID? = nil, windowID: (@MainActor () -> CGWindowID?)? = nil) {
+    /// Only ordinary app windows are captured (no desktop, menu bar or system overlays): the screens around
+    /// the Mac's show nothing but windows.
+    let windowsOnly: Bool
+    private var scDisplay: SCDisplay?
+    private var includedApps: Set<pid_t> = []
+
+    init(displayID: CGDirectDisplayID, device: MTLDevice, item: UUID? = nil, windowID: (@MainActor () -> CGWindowID?)? = nil,
+         windowsOnly: Bool = false) {
         self.displayID = displayID
+        self.windowsOnly = windowsOnly
         self.item = item
         self.windowID = windowID
         self.device = device
@@ -82,6 +91,21 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
         // Leave out our own windows (the Virtual Glasses viewer, the glasses view) — otherwise capturing the
         // screen they sit on shows them inside themselves.
+        self.scDisplay = scDisplay
+        if windowsOnly {
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            let apps = Self.regularApps(content)
+            includedApps = Set(apps.map { $0.processID })
+            let s = SCStream(filter: SCContentFilter(display: scDisplay, including: apps, exceptingWindows: []), configuration: cfg, delegate: self)
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            try await s.startCapture()
+            stream = s
+            config = cfg
+            rate = fps
+            isRunning = true
+            Log.info("capture", "started display \(displayID) at \(cfg.width)x\(cfg.height) (windows only)")
+            return
+        }
         let filter = ownApp.map { SCContentFilter(display: scDisplay, excludingApplications: [$0], exceptingWindows: []) }
             ?? SCContentFilter(display: scDisplay, excludingWindows: [])
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
@@ -125,6 +149,25 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         streamedSize = size
         isRunning = true
         Log.info("capture", "started window \(scWindow.windowID) (\(scWindow.owningApplication?.applicationName ?? "?")) at \(cfg.width)x\(cfg.height)")
+    }
+
+    /// Ordinary apps (Dock-icon apps), not ours.
+    private static func regularApps(_ content: SCShareableContent) -> [SCRunningApplication] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return content.applications.filter { a in
+            a.processID != me && NSRunningApplication(processIdentifier: a.processID)?.activationPolicy == .regular
+        }
+    }
+
+    /// Windows-only screens: takes in apps opened since (and drops quit ones).
+    func refreshApps() async {
+        guard windowsOnly, let s = stream, let d = scDisplay,
+              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return }
+        let apps = Self.regularApps(content)
+        let pids = Set(apps.map { $0.processID })
+        guard pids != includedApps else { return }
+        includedApps = pids
+        try? await s.updateContentFilter(SCContentFilter(display: d, including: apps, exceptingWindows: []))
     }
 
     /// Frames per second (lowered for screens out of view).

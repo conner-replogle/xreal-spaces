@@ -364,8 +364,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var arrangeWork: DispatchWorkItem?
 
     private func arrangeNow(glassesID: CGDirectDisplayID?) {
-        if displays.displayIDs.count == 9 {
-            DisplayArranger.arrangeGrid(cells: displays.displayIDs, glassesID: glassesID)   // the same grid as the space
+        if displays.displayIDs.count == 8 {
+            DisplayArranger.arrangeGrid(virtual: displays.displayIDs, glassesID: glassesID)   // the same grid as the space
         } else {
             DisplayArranger.arrange(virtualIDs: displays.displayIDs + [displays.deskID].compactMap { $0 }, glassesID: glassesID)
         }
@@ -411,7 +411,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             switch src {
             case .display(let id):
                 if let i = reusable.firstIndex(where: { $0.displayID == id && $0.item == nil && !$0.failed }) { return reusable.remove(at: i) }
-                return DisplayCapture(displayID: id, device: device)
+                // The screens around the Mac's show windows only (no desktop, menu bar or anything else).
+                return DisplayCapture(displayID: id, device: device, windowsOnly: displays.isOurs(id))
             case .window(let item):
                 if let i = reusable.firstIndex(where: { $0.item == item && !$0.failed }) { return reusable.remove(at: i) }
                 return DisplayCapture(displayID: displays.deskID ?? 0, device: device, item: item,
@@ -594,6 +595,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         let rt = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateCaptureRates() } }
         RunLoop.main.add(rt, forMode: .common)
         captureRateTimer = rt
+        tiler.screens = { [weak self] in self?.displays.displayIDs ?? [] }
+        tiler.macScreen = { [weak self] in self?.mirrorSourceID() }
+        tiler.onOccupied = { [weak self] ids in
+            guard let self else { return }
+            self.space.occupiedVirtual = Set(self.displays.displayIDs.indices.filter { ids.contains(self.displays.displayIDs[$0]) })
+        }
+        tiler.start()
+        appRefreshTimer?.invalidate()
+        let at = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let caps = self.captures
+                Task { for c in caps { await c.refreshApps() } }
+            }
+        }
+        RunLoop.main.add(at, forMode: .common)
+        appRefreshTimer = at
         windowPlacer.start()
         scheduleHostRender()
         if settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
@@ -689,6 +707,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     private func stopGlasses() {
         glassesSession = false
+        tiler.stop()
+        appRefreshTimer?.invalidate()
+        appRefreshTimer = nil
+        captureRateTimer?.invalidate()
+        captureRateTimer = nil
         windowPlacer.stop()
         windowPlacer.releaseAll(to: CGMainDisplayID())
         removeGlassesView()
@@ -1106,16 +1129,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     private var sectionKeys: [HotKey] = []
+    private let tiler = ScreenTiler()
+    private var appRefreshTimer: Timer?
     private var captureRateTimer: Timer?
 
-    /// The front window onto screen `i` of the grid, filling it (below its menu bar).
+    /// The front window onto grid position `i` (5 on the keys = the Mac screen), filling it (below its menu bar).
     private func moveFrontWindow(toScreen i: Int) {
-        guard i < displays.displayIDs.count, AXIsProcessTrusted(),
+        guard let target = displayID(for: NineGrid.source(at: i)), AXIsProcessTrusted(),
               let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         var w: CFTypeRef?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute as CFString, &w) == .success,
               let win = w else { return }
-        let area = WindowPlacer.contentRect(display: displays.displayIDs[i])
+        let area = WindowPlacer.contentRect(display: target).insetBy(dx: 0, dy: 0)
         WindowPlacer.setFrame(win as! AXUIElement, area)
         Log.info("windows", "\(app.localizedName ?? "window") → screen \(i + 1)")
     }
