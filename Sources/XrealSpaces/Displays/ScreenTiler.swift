@@ -31,6 +31,7 @@ final class ScreenTiler {
     /// After a start, windows are put back where they were (apps opening late too) until this time; nothing
     /// is saved meanwhile, so a fresh start can't overwrite the layout before it is back.
     private var restoreUntil = 0.0
+    private var lastRunning: Set<String> = []
 
     func start() {
         restoreUntil = CACurrentMediaTime() + 20
@@ -80,6 +81,10 @@ final class ScreenTiler {
 
         // Not while a button is held: a window being dragged is placed when it is let go.
         guard !CGEventSource.buttonState(.combinedSessionState, button: .left) else { return }
+        // A remembered app that wasn't open just opened: put its windows back.
+        let running = Set(saved.map(\.bundleID).filter { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty })
+        if !running.subtracting(lastRunning).isEmpty, now >= restoreUntil { restoreUntil = now + 10 }
+        lastRunning = running
         if now < restoreUntil {
             restore(everywhere, onScreen: onScreen, ids: ids)
         } else {
