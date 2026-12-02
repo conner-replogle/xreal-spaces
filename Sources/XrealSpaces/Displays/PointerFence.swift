@@ -82,10 +82,21 @@ final class PointerFence {
         guard blocked().contains(where: { $0.contains(loc) }) else { lastGood = loc; return }
         // Onto a fenced-off screen: hop across it (and any more like it) to the next screen that way, or stay
         // at the edge of the screen it came from.
-        guard let good = lastGood,
-              let from = NSScreen.screens.map({ Self.cgFrame($0) }).first(where: { $0.contains(good) }) else { return }
-        let jumped = hop(from: from, to: loc)
-        let held = jumped ?? CGPoint(x: min(max(loc.x, from.minX), from.maxX - 1), y: min(max(loc.y, from.minY), from.maxY - 1))
+        let fenced = blocked()
+        let open = Self.displays().filter { d in !fenced.contains { $0.intersects(d.insetBy(dx: 1, dy: 1)) } }
+        func clamp(_ p: CGPoint, _ r: CGRect) -> CGPoint { CGPoint(x: min(max(p.x, r.minX), r.maxX - 1), y: min(max(p.y, r.minY), r.maxY - 1)) }
+        let jumped: CGPoint?
+        let held: CGPoint
+        if let good = lastGood, let from = open.first(where: { $0.contains(good) }) {
+            jumped = hop(from: from, to: loc)
+            held = jumped ?? clamp(loc, from)
+        } else {
+            // It was left on an empty screen (a window drag ended there): onto the nearest open screen.
+            guard let nearest = open.min(by: { hypot(clamp(loc, $0).x - loc.x, clamp(loc, $0).y - loc.y) < hypot(clamp(loc, $1).x - loc.x, clamp(loc, $1).y - loc.y) })
+            else { return }
+            jumped = nil
+            held = clamp(loc, nearest)
+        }
         if CACurrentMediaTime() - lastNote > 0.5 {
             lastNote = CACurrentMediaTime()
             Log.info("pointer", jumped != nil ? "hopped an empty screen to (\(Int(held.x)), \(Int(held.y)))" : "held at an empty screen's edge (\(Int(held.x)), \(Int(held.y)))")
