@@ -415,6 +415,12 @@ final class SpaceController {
 
     // MARK: Snapshot
 
+    /// The screen the pointer is on: drawn last, so it is on top where screens overlap.
+    var focusedSource: ScreenSource? { didSet { if focusedSource != oldValue { publish() } } }
+
+    /// A window is being dragged: the empty screens show a faint outline (where it can go).
+    var showDropTargets = false { didSet { if showDropTargets != oldValue { publish() } } }
+
     /// Virtual screens with windows on them (nil = show all): only these are drawn.
     var occupiedVirtual: Set<Int>? { didSet { if occupiedVirtual != oldValue { publish() } } }
 
@@ -439,15 +445,26 @@ final class SpaceController {
         var overContent = false
         if case .content = hover, drag == nil { overContent = true }
         if overContent { s.macPointer = macPointer }
-        s.screens = layout.screens.filter { item in
+        let visible = layout.screens.filter { item in
             if case .virtual(let i) = item.source, let shown = occupiedVirtual { return shown.contains(i) }
             return true
-        }.map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0), alpha: fade, aspect: aspect($0)) }
+        }
+        s.screens = (visible.filter { $0.source != focusedSource } + visible.filter { $0.source == focusedSource }).map { SceneScreen(placement: $0, textureIndex: textureIndex(for: $0), alpha: fade, aspect: aspect($0)) }
         s.showHandles = alwaysShowHandles || cursor != nil || drag != nil
         s.hover = hover
         s.dragging = drag != nil
         s.cursor = cursor
         if arranging || alwaysShowHandles { buildChrome(into: &s) }
+        if showDropTargets, let shown = occupiedVirtual {
+            for item in layout.screens {
+                guard case .virtual(let i) = item.source, !shown.contains(i) else { continue }
+                var g = item
+                g.distance *= 1.002
+                let a = aspect(item)
+                s.chrome.append(SceneChrome(placement: g, aspect: a, shape: .fill(radius: 0.015), color: SIMD4(0.55, 0.7, 1, 0.06)))
+                s.chrome.append(SceneChrome(placement: g, aspect: a, shape: .outline(radius: 0.015), color: SIMD4(0.8, 0.88, 1, 0.45)))
+            }
+        }
         if arranging, let c = cursor, !(overContent && macPointer != nil) {
             // A white dot with a dark ring: visible over light and dark content.
             let ring = ScreenPlacement(source: .mainDisplay, yaw: c.yaw, pitch: c.pitch, distance: 1.0, widthDegrees: 1.5, curvature: 0)

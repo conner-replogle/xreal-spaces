@@ -602,6 +602,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             self.space.occupiedVirtual = Set(self.displays.displayIDs.indices.filter { ids.contains(self.displays.displayIDs[$0]) })
         }
         tiler.start()
+        fence.blocked = { [weak self] in
+            guard let self else { return [] }
+            let occupied = self.space.occupiedVirtual ?? Set(self.displays.displayIDs.indices)
+            var out = self.displays.displayIDs.indices.filter { !occupied.contains($0) }.map { CGDisplayBounds(self.displays.displayIDs[$0]) }
+            if let g = self.glassesTarget() { out.append(CGDisplayBounds(g)) }
+            return out
+        }
+        fence.onWindowDrag = { [weak self] on in self?.space.showDropTargets = on }
+        fence.onDisplay = { [weak self] id in
+            guard let self else { return }
+            self.space.focusedSource = id == self.mirrorSourceID() ? .mainDisplay
+                : self.displays.displayIDs.firstIndex(of: id).map { .virtual($0) }
+        }
+        fence.start()
         appRefreshTimer?.invalidate()
         let at = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -708,6 +722,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private func stopGlasses() {
         glassesSession = false
         tiler.stop()
+        fence.stop()
         appRefreshTimer?.invalidate()
         appRefreshTimer = nil
         captureRateTimer?.invalidate()
@@ -1130,6 +1145,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     private var sectionKeys: [HotKey] = []
     private let tiler = ScreenTiler()
+    private let fence = PointerFence()
     private var appRefreshTimer: Timer?
     private var captureRateTimer: Timer?
 
