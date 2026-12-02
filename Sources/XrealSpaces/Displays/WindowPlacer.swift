@@ -47,11 +47,15 @@ final class WindowPlacer {
         return pins[item]?.windowID
     }
 
-    /// Where an item's window is (global points): the part of the desk the pointer works in for it.
+    /// Where an item's window is (global points): the part of the desk the pointer works in for it. Cached
+    /// (asked for on every mouse movement; macOS's window list is slow), refreshed by `sync` once a second.
     func frame(of item: UUID) -> CGRect? {
-        guard let id = pins[item]?.windowID else { return nil }
-        return Self.bounds(of: id)
+        if let f = frames[item] { return f }
+        guard let id = pins[item]?.windowID, let f = Self.bounds(of: id) else { return nil }
+        frames[item] = f
+        return f
     }
+    private var frames: [UUID: CGRect] = [:]
 
     /// The desk's area below its menu bar, where windows go.
     func deskArea() -> CGRect? {
@@ -76,9 +80,12 @@ final class WindowPlacer {
         for (entry, want) in zip(entries, spots) {
             if pins[entry.item] == nil, let found = Self.find(entry.binding) { pins[entry.item] = found }
             guard let pin = pins[entry.item] else { continue }
-            guard let now = Self.frame(of: pin.window) else { pins[entry.item] = nil; continue }   // window gone
+            guard let now = Self.frame(of: pin.window) else { pins[entry.item] = nil; frames[entry.item] = nil; continue }   // window gone
             if abs(now.minX - want.minX) > 2 || abs(now.minY - want.minY) > 2 || abs(now.width - want.width) > 2 || abs(now.height - want.height) > 2 {
                 Self.setFrame(pin.window, want)
+                frames[entry.item] = Self.frame(of: pin.window) ?? want
+            } else {
+                frames[entry.item] = now
             }
         }
         afterSync()
@@ -86,6 +93,7 @@ final class WindowPlacer {
 
     /// Puts an item's window back on `display` (centred, as large as fits) and forgets it.
     func release(item: UUID, to display: CGDirectDisplayID) {
+        frames[item] = nil
         guard let pin = pins.removeValue(forKey: item) else { return }
         let d = CGDisplayBounds(display)
         let size = Self.frame(of: pin.window)?.size ?? CGSize(width: 1200, height: 800)

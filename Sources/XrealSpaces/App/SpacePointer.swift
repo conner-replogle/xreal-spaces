@@ -55,6 +55,7 @@ final class SpacePointer {
     /// isn't getting the input: then the pointer goes back to being the Mac's).
     private var stats = (moves: 0, dist: 0.0, sent: 0, back: 0, since: 0.0)
     private var failedSafe = false
+    private var silentSeconds = 0
 
     init(space: SpaceController) { self.space = space }
 
@@ -136,7 +137,8 @@ final class SpacePointer {
         let where_: String = { if case .content(let id, _) = space.hover { return item(id).map { $0.window?.appName ?? "\($0.source)" } ?? "?" }; return "\(space.hover)" }()
         Log.info("pointer", String(format: "1 s: %d moves (%.0f pt), sent %d, came back %d; at yaw %.1f° pitch %.1f° over %@",
                                    stats.moves, stats.dist, stats.sent, stats.back, dir.yaw, dir.pitch, where_))
-        if stats.sent >= 10, stats.back * 2 < stats.sent {
+        if stats.sent >= 10, stats.back == 0 { silentSeconds += 1 } else { silentSeconds = 0 }
+        if silentSeconds >= 2 {
             Log.info("pointer", "FAIL-SAFE: events sent on to macOS aren't arriving; the pointer is the Mac's again")
             failedSafe = true
             disengage()

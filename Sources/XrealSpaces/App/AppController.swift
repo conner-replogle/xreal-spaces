@@ -378,6 +378,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
 
     /// The real screen to show straight ahead: the built-in display, else the main display.
     private func mirrorSourceID() -> CGDirectDisplayID? {
+        // Asked on every mouse movement: remembered for a second (listing displays is slow).
+        let now = CACurrentMediaTime()
+        if let c = mirrorCache, now - c.time < 1 { return c.id }
+        let id = findMirrorSource()
+        mirrorCache = (id, now)
+        return id
+    }
+    private var mirrorCache: (id: CGDirectDisplayID?, time: Double)?
+
+    private func findMirrorSource() -> CGDirectDisplayID? {
         guard space.hasMainDisplay else { return nil }
         let glasses = glassesTarget()
         let all = GlassesLink.activeDisplays().filter { $0.id != glasses && !displays.isOurs($0.id) && $0.vendor != VirtualDisplayManager.vendorID }
@@ -433,6 +443,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     }
 
     @objc private func screensChanged() {
+        mirrorCache = nil
         lastScreenChange = CACurrentMediaTime()
         checkGlassesSafety()
         Log.info("app", "screen parameters changed")
