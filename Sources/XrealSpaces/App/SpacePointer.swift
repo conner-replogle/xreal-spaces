@@ -51,6 +51,11 @@ final class SpacePointer {
 
     static let tag: Int64 = 0x5852_5350                      // our own posted events
 
+    /// Health: physical movement, events sent on, and our events seen coming back (they must, or macOS
+    /// isn't getting the input: then the pointer goes back to being the Mac's).
+    private var stats = (moves: 0, dist: 0.0, sent: 0, back: 0, since: 0.0)
+    private var failedSafe = false
+
     init(space: SpaceController) { self.space = space }
 
     var lastItemID: UUID? { lastItem }
@@ -96,8 +101,8 @@ final class SpacePointer {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return true
         }
-        if e.getIntegerValueField(.eventSourceUserData) == Self.tag { return true }      // ours
-        let want = glassesWindow() != nil && !space.layout.screens.isEmpty
+        if e.getIntegerValueField(.eventSourceUserData) == Self.tag { stats.back += 1; return true }      // ours
+        let want = !failedSafe && glassesWindow() != nil && !space.layout.screens.isEmpty
         if want != engaged { want ? engage() : disengage() }
         guard engaged else { return true }
         switch type {
@@ -109,7 +114,10 @@ final class SpacePointer {
             }
             return true
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            move(dx: e.getDoubleValueField(.mouseEventDeltaX), dy: e.getDoubleValueField(.mouseEventDeltaY), event: e)
+            let dx = Double(e.getIntegerValueField(.mouseEventDeltaX)), dy = Double(e.getIntegerValueField(.mouseEventDeltaY))
+            stats.moves += 1; stats.dist += abs(dx) + abs(dy)
+            move(dx: dx, dy: dy, event: e)
+            checkHealth()
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             press(e, left: type == .leftMouseDown)
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
@@ -119,6 +127,21 @@ final class SpacePointer {
         default: break
         }
         return false
+    }
+
+    private func checkHealth() {
+        let now = CACurrentMediaTime()
+        if stats.since == 0 { stats.since = now }
+        guard now - stats.since >= 1 else { return }
+        let where_: String = { if case .content(let id, _) = space.hover { return item(id).map { $0.window?.appName ?? "\($0.source)" } ?? "?" }; return "\(space.hover)" }()
+        Log.info("pointer", String(format: "1 s: %d moves (%.0f pt), sent %d, came back %d; at yaw %.1f° pitch %.1f° over %@",
+                                   stats.moves, stats.dist, stats.sent, stats.back, dir.yaw, dir.pitch, where_))
+        if stats.sent >= 10, stats.back == 0 {
+            Log.info("pointer", "FAIL-SAFE: events sent on to macOS aren't arriving; the pointer is the Mac's again")
+            failedSafe = true
+            disengage()
+        }
+        stats = (0, 0, 0, 0, now)
     }
 
     private func engage() {
@@ -261,6 +284,7 @@ final class SpacePointer {
         c.location = p
         c.setIntegerValueField(.eventSourceUserData, value: Self.tag)
         c.post(tap: .cghidEventTap)
+        stats.sent += 1
     }
 
     private func post(_ type: CGEventType, at p: CGPoint, clicks: Int64) {
@@ -268,6 +292,7 @@ final class SpacePointer {
         if clicks > 0 { c.setIntegerValueField(.mouseEventClickState, value: clicks) }
         c.setIntegerValueField(.eventSourceUserData, value: Self.tag)
         c.post(tap: .cghidEventTap)
+        stats.sent += 1
     }
 
     // MARK: Geometry
