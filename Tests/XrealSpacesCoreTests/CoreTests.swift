@@ -1032,3 +1032,29 @@ import simd
         #expect(l.virtualCount == 2)
     }
 }
+
+@Suite struct NineGridTests {
+    @Test func nineScreensAndTheMacBelow() {
+        let l = NineGrid.layout(macSize: CGSize(width: 1728, height: 1117))
+        #expect(l.virtualCount == 9)
+        #expect(l.screens.count == 10)
+        let centre = l.screens[4], below = l.screens[7], mac = l.screens[9]
+        #expect(abs(centre.yaw) < 1e-9 && abs(centre.pitch) < 1e-9)
+        #expect(mac.source == .mainDisplay && mac.pitch < below.pitch && abs(mac.yaw) < 1e-9)
+        // Neighbours touch, none overlap.
+        let a: (ScreenPlacement) -> Double = { $0.source == .mainDisplay ? 1117.0 / 1728 : 9.0 / 16 }
+        for i in l.screens.indices { for j in l.screens.indices where i < j {
+            #expect(!LayoutSnap.overlaps(l.screens[i], l.screens[j], aspect: a), "\(i) overlaps \(j)")
+        } }
+    }
+
+    @Test func macArrangementIsTheSameGrid() {
+        let main = CGRect(x: 0, y: 0, width: 1728, height: 1117), cell = CGSize(width: 1920, height: 1080)
+        let o = GridArrangement.origins(main: main, cell: cell, glasses: CGSize(width: 1920, height: 1200))
+        // Bottom-middle sits on the Mac's top edge, centred; rows and columns touch exactly.
+        #expect(o.cells[7] == CGPoint(x: 864 - 960, y: -1080))
+        #expect(o.cells[4] == CGPoint(x: -96, y: -2160))
+        #expect(o.cells[3].x + 1920 == o.cells[4].x && o.cells[1].y + 1080 == o.cells[4].y)
+        #expect(o.glasses == CGPoint(x: 0, y: 1117))
+    }
+}

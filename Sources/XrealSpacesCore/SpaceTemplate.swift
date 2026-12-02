@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// An app window shown in the space, identified so it can be found again (also after a relaunch).
@@ -121,5 +122,44 @@ public enum Template {
     }
     public static func flatWidth(forHeight h: Double, aspect: Double) -> Double {
         2 * atan(tan(h / 2 * .pi / 180) / aspect) * 180 / .pi
+    }
+}
+
+/// The fixed space: nine identical screens in a 3×3 grid around straight ahead, with the Mac's own screen
+/// below the bottom-middle one (where the laptop is). The Mac's display arrangement is the same grid
+/// (`GridArrangement`), so the ordinary Mac pointer crosses from screen to screen exactly as they sit in
+/// the space. Windows are moved onto a screen; screens never move.
+public enum NineGrid {
+    public static let cell = VirtualResolution(width: 1920, height: 1080, hiDPI: false)   // 1:1 with what the glasses can show
+    public static let name = "3×3 Screens"
+
+    /// Screens 0…8 row by row from the top left (4 = straight ahead), then the Mac screen (`macSize` in points).
+    public static func layout(macSize: CGSize, distance: Double = 1.5) -> SpaceLayoutPreset {
+        let t = SpaceTemplate.grid3x3
+        var screens = (0..<9).map { i in
+            t.place(ScreenPlacement(source: .virtual(i), distance: distance, resolution: cell), inSlot: i, aspect: cell.aspect)
+        }
+        // The Mac screen: as wide as its points are next to a 1920-point screen, under the middle column.
+        let slot = t.slots[7]
+        let macAspect = macSize.width > 0 ? Double(macSize.height / macSize.width) : 10.0 / 16
+        let width = 2 * atan(tan(slot.widthDegrees / 2 * .pi / 180) * Double(macSize.width) / Double(cell.width)) * 180 / .pi
+        var mac = ScreenPlacement(source: .mainDisplay, distance: distance, widthDegrees: width, curvature: 0)
+        mac.pitch = slot.pitch - slot.heightDegrees / 2 - Template.flatHeight(width, aspect: macAspect) / 2
+        screens.append(mac)
+        return SpaceLayoutPreset(name: name, screens: screens)
+    }
+}
+
+/// The Mac's display arrangement for `NineGrid`: nine equal displays touching in a 3×3 grid, the Mac's own
+/// display (the origin) centred under the bottom-middle one, and the glasses' own display parked under the
+/// Mac's (the cursor guard keeps the pointer off it).
+public enum GridArrangement {
+    /// Top-left origins (global points, y down) for the nine cells (row by row) and the glasses' display.
+    public static func origins(main: CGRect, cell: CGSize, glasses: CGSize?) -> (cells: [CGPoint], glasses: CGPoint?) {
+        let left = (main.midX - cell.width / 2 - cell.width).rounded()
+        let top = main.minY - 3 * cell.height
+        var cells: [CGPoint] = []
+        for r in 0..<3 { for c in 0..<3 { cells.append(CGPoint(x: left + CGFloat(c) * cell.width, y: top + CGFloat(r) * cell.height)) } }
+        return (cells, glasses.map { _ in CGPoint(x: main.minX, y: main.maxY) })
     }
 }

@@ -57,6 +57,26 @@ enum DisplayArranger {
         return err == .success
     }
 
+    /// The 3×3 grid of screens (`GridArrangement`): nine displays touching edge to edge above the Mac's,
+    /// the glasses' display parked below it. Nothing is changed if it is already so.
+    @discardableResult
+    static func arrangeGrid(cells: [CGDirectDisplayID], glassesID: CGDirectDisplayID?) -> Bool {
+        let mainID = CGMainDisplayID()
+        guard cells.count == 9, mainID != glassesID, !cells.contains(mainID) else { return false }
+        let o = GridArrangement.origins(main: CGDisplayBounds(mainID), cell: CGDisplayBounds(cells[0]).size,
+                                        glasses: glassesID.map { CGDisplayBounds($0).size })
+        var moves = Array(zip(cells, o.cells))
+        if let g = glassesID, let p = o.glasses { moves.append((g, p)) }
+        guard moves.contains(where: { id, p in let b = CGDisplayBounds(id); return abs(b.minX - p.x) > 1 || abs(b.minY - p.y) > 1 })
+        else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        for (id, p) in moves { CGConfigureDisplayOrigin(config, id, Int32(p.x), Int32(p.y)) }
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        Log.info("arrange", "3×3 grid: " + moves.map { "\($0.0)@\(Int($0.1.x)),\(Int($0.1.y))" }.joined(separator: " ") + ": \(err.rawValue)")
+        return err == .success
+    }
+
     /// Applies the arrangement for this session if it differs. Returns true if anything changed.
     @discardableResult
     static func arrange(virtualIDs: [CGDirectDisplayID], glassesID: CGDirectDisplayID?) -> Bool {

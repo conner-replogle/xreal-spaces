@@ -77,7 +77,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.queueDepth = 3
-        cfg.showsCursor = false          // the pointer is drawn by us (PointerImage)
+        cfg.showsCursor = true
         cfg.capturesAudio = false
 
         // Leave out our own windows (the Virtual Glasses viewer, the glasses view) — otherwise capturing the
@@ -88,6 +88,8 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await s.startCapture()
         stream = s
+        config = cfg
+        rate = fps
         isRunning = true
         Log.info("capture", "started display \(displayID) at \(cfg.width)x\(cfg.height)")
     }
@@ -112,7 +114,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.queueDepth = 3
-        cfg.showsCursor = false          // the pointer is drawn by us (PointerImage)
+        cfg.showsCursor = true
         cfg.capturesAudio = false
         cfg.ignoreShadowsSingleWindow = true
         let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scWindow), configuration: cfg, delegate: self)
@@ -123,6 +125,15 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         streamedSize = size
         isRunning = true
         Log.info("capture", "started window \(scWindow.windowID) (\(scWindow.owningApplication?.applicationName ?? "?")) at \(cfg.width)x\(cfg.height)")
+    }
+
+    /// Frames per second (lowered for screens out of view).
+    private var rate = 0.0
+    func setFrameRate(_ fps: Double) {
+        guard let s = stream, let cfg = config, fps != rate else { return }
+        rate = fps
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        s.updateConfiguration(cfg) { _ in }
     }
 
     /// The window was resized: stream it at its new size.

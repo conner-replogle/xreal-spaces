@@ -20,7 +20,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private let cursorGuard = CursorGuard()
     private let recorder = MotionRecorder()
     private let windowRescuer = WindowRescuer()
-    private lazy var space = SpaceController(layout: settings.space.migratingWindowsToDesk())
+    /// The fixed 3×3 grid of screens with the Mac's screen below (screens never move; windows do).
+    private lazy var space = SpaceController(layout: NineGrid.layout(macSize: CGDisplayBounds(CGMainDisplayID()).size))
     private lazy var spacePointer: SpacePointer = {
         let p = SpacePointer(space: space)
         p.displayFor = { [weak self] src in self?.displayID(for: src) }
@@ -171,14 +172,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
             MainActor.assumeIsolated { self?.toggleReferenceGrid() }
         }
         // Debug while wearing the glasses: ⌃⌥P frame prediction on/off, ⌃⌥T raw gyro on/off, ⌃⌥M mark "I see it now".
+        // ⌃⌥1…9: the front window onto screen 1…9 (row by row from the top left; 5 = straight ahead), filling it.
+        sectionKeys = [UInt32(kVK_ANSI_1), UInt32(kVK_ANSI_2), UInt32(kVK_ANSI_3), UInt32(kVK_ANSI_4), UInt32(kVK_ANSI_5),
+                       UInt32(kVK_ANSI_6), UInt32(kVK_ANSI_7), UInt32(kVK_ANSI_8), UInt32(kVK_ANSI_9)].enumerated().compactMap { i, key in
+            HotKey(keyCode: key, modifiers: UInt32(controlKey | optionKey)) { [weak self] in
+                MainActor.assumeIsolated { self?.moveFrontWindow(toScreen: i) }
+            }
+        }
         debugKeys = [
-            // ⌃⌥A: the toolbar (Add Window, Add Screen, Template, Recenter), below where you look.
-            HotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.space.toggleToolbar(gaze: self.spacePointer.gaze())
-                }
-            },
             HotKey(keyCode: UInt32(kVK_ANSI_P), modifiers: UInt32(controlKey | optionKey)) { [weak self] in
                 MainActor.assumeIsolated { self?.toggleFramePrediction() }
             },
@@ -331,7 +332,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         }
         let before = displays.displayIDs
         displays.ensure(specs: specs)
-        displays.ensureDesk(refreshRate: settings.refreshRate)
+        if !space.windowItems.isEmpty { displays.ensureDesk(refreshRate: settings.refreshRate) }
+        Self.blackWallpaper(on: displays.displayIDs)
         if displays.displayIDs != before { restartCaptures() }
         if displays.displayIDs.count < specs.count {
             // Creation fails while the display system is asleep; retry while the screens are wanted.
@@ -362,8 +364,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     private var arrangeWork: DispatchWorkItem?
 
     private func arrangeNow(glassesID: CGDirectDisplayID?) {
-        // A fixed row that doesn't depend on where items are in the space, so it never changes as they move.
-        DisplayArranger.arrange(virtualIDs: displays.displayIDs + [displays.deskID].compactMap { $0 }, glassesID: glassesID)
+        if displays.displayIDs.count == 9 {
+            DisplayArranger.arrangeGrid(cells: displays.displayIDs, glassesID: glassesID)   // the same grid as the space
+        } else {
+            DisplayArranger.arrange(virtualIDs: displays.displayIDs + [displays.deskID].compactMap { $0 }, glassesID: glassesID)
+        }
     }
 
     /// Virtual screens exist only while something shows them, so windows are never stranded.
@@ -584,7 +589,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         windowRescuer.start()
         startWatchdog()
         startHeadUpdates()
-        spacePointer.start()
+        // The ordinary Mac pointer: the displays are arranged exactly like the screens in the space.
+        captureRateTimer?.invalidate()
+        let rt = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateCaptureRates() } }
+        RunLoop.main.add(rt, forMode: .common)
+        captureRateTimer = rt
         windowPlacer.start()
         scheduleHostRender()
         if settings.savedGyroBias == nil, tracker.gyroBiasMeasuredThisSession == nil {
@@ -1094,6 +1103,51 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
         space.macPointer = ScenePanel(placement: ScreenPlacement(source: .mainDisplay, yaw: d.yaw, pitch: d.pitch, distance: s.distance * 0.995,
                                                                  widthDegrees: width, curvature: 0),
                                       aspect: Double(size.height / size.width), texture: tex, radius: 0)
+    }
+
+    private var sectionKeys: [HotKey] = []
+    private var captureRateTimer: Timer?
+
+    /// The front window onto screen `i` of the grid, filling it (below its menu bar).
+    private func moveFrontWindow(toScreen i: Int) {
+        guard i < displays.displayIDs.count, AXIsProcessTrusted(),
+              let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        var w: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute as CFString, &w) == .success,
+              let win = w else { return }
+        let area = WindowPlacer.contentRect(display: displays.displayIDs[i])
+        WindowPlacer.setFrame(win as! AXUIElement, area)
+        Log.info("windows", "\(app.localizedName ?? "window") → screen \(i + 1)")
+    }
+
+    /// Black desktops on the virtual screens: black shows as nothing in the glasses, so an empty screen is
+    /// invisible and only windows appear.
+    static func blackWallpaper(on ids: [CGDirectDisplayID]) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("xrealspaces-black.png")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8, samplesPerPixel: 3,
+                                       hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+            if let data = rep?.representation(using: .png, properties: [:]) { try? data.write(to: url) }
+        }
+        for screen in NSScreen.screens {
+            guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber, ids.contains(n.uint32Value) else { continue }
+            try? NSWorkspace.shared.setDesktopImageURL(url, for: screen, options: [.fillColor: NSColor.black])
+        }
+    }
+
+    /// Screens you aren't looking at update 10 times a second instead of 60 (ScreenCaptureKit only sends a
+    /// frame when something changed, so empty screens cost nothing either way).
+    private func updateCaptureRates() {
+        let f = tracker.pose(at: CACurrentMediaTime()).pose.orientation.act(SIMD3(0, 0, -1))
+        let gaze = SpaceGeometry.angles(of: f)
+        let full = settings.refreshRate
+        for s in space.layout.screens {
+            let idx = space.textureIndex(for: s)
+            guard idx < captures.count else { continue }
+            let h = s.heightDegrees(aspect: space.aspect(s))
+            let inView = abs(LayoutSnap.wrapDegrees(s.yaw - gaze.yaw)) < 23 + s.widthDegrees / 2 && abs(s.pitch - gaze.pitch) < 15 + h / 2
+            captures[idx].setFrameRate(inView ? full : 10)
+        }
     }
 
     /// The part of the Mac's screens an item shows (global points): its display, or its window on the desk.
