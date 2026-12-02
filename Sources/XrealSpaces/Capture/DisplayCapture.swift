@@ -31,7 +31,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// the Mac's show nothing but windows.
     let windowsOnly: Bool
     private var scDisplay: SCDisplay?
-    private var includedApps: Set<pid_t> = []
+    private var excluded: Set<CGWindowID> = []
 
     init(displayID: CGDirectDisplayID, device: MTLDevice, item: UUID? = nil, windowID: (@MainActor () -> CGWindowID?)? = nil,
          windowsOnly: Bool = false) {
@@ -93,10 +93,12 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         // screen they sit on shows them inside themselves.
         self.scDisplay = scDisplay
         if windowsOnly {
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-            let apps = Self.regularApps(content)
-            includedApps = Set(apps.map { $0.processID })
-            let s = SCStream(filter: SCContentFilter(display: scDisplay, including: apps, exceptingWindows: []), configuration: cfg, delegate: self)
+            // The whole display minus the system's own windows (desktop, menu bar, Dock, Control Center…).
+            // Naming the apps to include instead makes macOS badge every window as being shared.
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            let hidden = Self.systemWindows(content)
+            excluded = Set(hidden.map { $0.windowID })
+            let s = SCStream(filter: SCContentFilter(display: scDisplay, excludingWindows: hidden), configuration: cfg, delegate: self)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await s.startCapture()
             stream = s
@@ -151,23 +153,24 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         Log.info("capture", "started window \(scWindow.windowID) (\(scWindow.owningApplication?.applicationName ?? "?")) at \(cfg.width)x\(cfg.height)")
     }
 
-    /// Ordinary apps (Dock-icon apps), not ours.
-    private static func regularApps(_ content: SCShareableContent) -> [SCRunningApplication] {
+    /// Windows that aren't an ordinary app's: the desktop, the menu bar, the Dock, Control Center…, and ours.
+    private static func systemWindows(_ content: SCShareableContent) -> [SCWindow] {
         let me = ProcessInfo.processInfo.processIdentifier
-        return content.applications.filter { a in
-            a.processID != me && NSRunningApplication(processIdentifier: a.processID)?.activationPolicy == .regular
+        return content.windows.filter { w in
+            guard let app = w.owningApplication, app.processID != me else { return true }
+            return NSRunningApplication(processIdentifier: app.processID)?.activationPolicy != .regular
         }
     }
 
-    /// Windows-only screens: takes in apps opened since (and drops quit ones).
+    /// Windows-only screens: leaves out system windows that appeared since (new menu bar items and so on).
     func refreshApps() async {
         guard windowsOnly, let s = stream, let d = scDisplay,
-              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false) else { return }
-        let apps = Self.regularApps(content)
-        let pids = Set(apps.map { $0.processID })
-        guard pids != includedApps else { return }
-        includedApps = pids
-        try? await s.updateContentFilter(SCContentFilter(display: d, including: apps, exceptingWindows: []))
+              let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { return }
+        let hidden = Self.systemWindows(content)
+        let ids = Set(hidden.map { $0.windowID })
+        guard ids != excluded else { return }
+        excluded = ids
+        try? await s.updateContentFilter(SCContentFilter(display: d, excludingWindows: hidden))
     }
 
     /// Frames per second (lowered for screens out of view).
