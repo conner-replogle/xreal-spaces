@@ -122,6 +122,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate, Text
     // MARK: Lifecycle
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.info("app", "launch args=\(args.dropFirst().joined(separator: " "))")
+        // One instance only: two would fight over the displays and the pointer. A start for the glasses
+        // replaces another instance; a plain start leaves the running one alone.
+        let me = NSRunningApplication.current
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .filter { $0.processIdentifier != me.processIdentifier }
+        if !others.isEmpty {
+            if args.contains("--glasses") {
+                Log.info("app", "another instance was running; closing it")
+                others.forEach { $0.forceTerminate() }
+            } else {
+                Log.info("app", "already running; this start quits")
+                NSApp.terminate(nil)
+                return
+            }
+        }
         if args.contains("--reset-space") {
             // Windows on our displays went back to the Mac's screen when the last run's displays went away.
             settings.space = Self.macScreenOnly
