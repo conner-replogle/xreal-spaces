@@ -20,6 +20,7 @@ final class PointerFence {
     private var lastGood: CGPoint?
     private var pressed: (id: CGWindowID, frame: CGRect)?
     private var lastCheck = 0.0
+    private var lastNote = 0.0
     private(set) var draggingWindow = false
 
     func start() {
@@ -83,8 +84,12 @@ final class PointerFence {
         // at the edge of the screen it came from.
         guard let good = lastGood,
               let from = NSScreen.screens.map({ Self.cgFrame($0) }).first(where: { $0.contains(good) }) else { return }
-        let held = hop(from: from, to: loc)
-            ?? CGPoint(x: min(max(loc.x, from.minX), from.maxX - 1), y: min(max(loc.y, from.minY), from.maxY - 1))
+        let jumped = hop(from: from, to: loc)
+        let held = jumped ?? CGPoint(x: min(max(loc.x, from.minX), from.maxX - 1), y: min(max(loc.y, from.minY), from.maxY - 1))
+        if CACurrentMediaTime() - lastNote > 0.5 {
+            lastNote = CACurrentMediaTime()
+            Log.info("pointer", jumped != nil ? "hopped an empty screen to (\(Int(held.x)), \(Int(held.y)))" : "held at an empty screen's edge (\(Int(held.x)), \(Int(held.y)))")
+        }
         CGWarpMouseCursorPosition(held)
         CGAssociateMouseAndMouseCursorPosition(1)            // no input pause after the warp
         e.location = held

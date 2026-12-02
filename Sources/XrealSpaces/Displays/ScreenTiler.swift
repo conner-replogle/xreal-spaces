@@ -16,6 +16,7 @@ final class ScreenTiler {
 
     private var timer: Timer?
     private var occupied: Set<CGDirectDisplayID> = []
+    private var reported = false
     private var order: [CGWindowID: Double] = [:]          // when each window arrived on its screen
 
     func start() {
@@ -49,7 +50,12 @@ final class ScreenTiler {
         for ws in onScreen { for w in ws where order[w.id] == nil { order[w.id] = now } }
 
         let nowOccupied = Set(ids.indices.filter { !onScreen[$0].isEmpty }.map { ids[$0] })
-        if nowOccupied != occupied { occupied = nowOccupied; onOccupied(nowOccupied) }
+        if nowOccupied != occupied || !reported {
+            occupied = nowOccupied
+            reported = true
+            onOccupied(nowOccupied)
+            Log.info("windows", "screens with windows: \(ids.indices.filter { nowOccupied.contains(ids[$0]) }.map { "\($0 < 4 ? $0 + 1 : $0 + 2)" }.joined(separator: ", "))")
+        }
 
         // Not while a button is held: a window being dragged is placed when it is let go.
         guard !CGEventSource.buttonState(.combinedSessionState, button: .left) else { return }
